@@ -1,6 +1,6 @@
 # Xray 双协议一键安装脚本
 
-版本：`v26.11.28`
+版本：`v26.11.29`
 
 一键安装和管理 Xray 的 **VLESS-Reality、Shadowsocks-2022 或双协议**。
 
@@ -15,7 +15,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/yahuisme/xray-dual/main/inst
 选择 `1` 安装，再选择协议；完成后将输出的链接导入支持对应协议的客户端。
 
 - **VLESS-Reality**：TLS 伪装，默认端口 `443`、SNI `www.sega.com`；客户端须支持 REALITY + Vision，无需自有域名或证书。
-- **SS-2022**：默认端口 `8388`，使用 `2022-blake3-aes-128-gcm`；客户端须支持此算法。
+- **SS-2022**：新装默认监听 TCP/UDP `8388`，使用 `2022-blake3-aes-128-gcm`；客户端须支持此算法。重装保留原来的 TCP/UDP 设置。
 - **双协议**：同时安装，使用不同端口，分别连接。
 
 交互安装或追加 SS 时，若 VLESS 使用 `65535`，SS 默认使用 `8388`，也可输入其他空闲端口。

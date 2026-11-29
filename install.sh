@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.11.28
+# 版本: v26.11.29
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.11.28"
+readonly SCRIPT_VERSION="v26.11.29"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -173,8 +173,7 @@ generate_ss_key() {
 }
 
 inbound_listen() {
-    local current
-    current=$(get_managed_inbound "$1") || return 1
+    local current="$1"
     if [[ -n "$current" ]]; then
         jq -c '.listen // null' <<< "$current"
     elif [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 && $(< /proc/sys/net/ipv6/conf/all/disable_ipv6) == 0 ]]; then
@@ -188,8 +187,9 @@ build_vless_inbound() {
     local port="$1" uuid="$2" domain="$3" private_key="$4" public_key="$5" shortid="20220701"
     is_valid_port "$port" && is_valid_uuid "$uuid" && is_valid_domain "$domain" || return 1
     [[ "$private_key" =~ ^[A-Za-z0-9_-]{43}$ && "$public_key" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
-    local listen
-    listen=$(inbound_listen vless) || return 1
+    local current listen
+    current=$(get_managed_inbound vless) || return 1
+    listen=$(inbound_listen "$current") || return 1
     jq -n --argjson listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg domain "$domain" --arg private_key "$private_key" --arg shortid "$shortid" \
     '{ "tag": "xray-dual-vless", "listen": $listen, "port": $port, "protocol": "vless", "settings": {"users": [{"id": $uuid, "flow": "xtls-rprx-vision"}], "decryption": "none"}, "streamSettings": {"method": "raw", "security": "reality", "realitySettings": {"show": false, "target": ($domain + ":443"), "xver": 0, "serverNames": [$domain], "privateKey": $private_key, "shortIds": [$shortid]}}, "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]} }'
 }
@@ -197,10 +197,14 @@ build_vless_inbound() {
 build_ss_inbound() {
     local port="$1" password="$2"
     is_valid_port "$port" && validate_ss2022_password "$password" || return 1
-    local listen
-    listen=$(inbound_listen shadowsocks) || return 1
-    jq -n --argjson listen "$listen" --argjson port "$port" --arg password "$password" \
-    '{ "tag": "xray-dual-ss", "listen": $listen, "port": $port, "protocol": "shadowsocks", "settings": {"method": "2022-blake3-aes-128-gcm", "password": $password} }'
+    local current listen
+    current=$(get_managed_inbound shadowsocks) || return 1
+    listen=$(inbound_listen "$current") || return 1
+    jq --argjson listen "$listen" --argjson port "$port" --arg password "$password" \
+    '. as $current | { "tag": "xray-dual-ss", "listen": $listen, "port": $port, "protocol": "shadowsocks", "settings": {"method": "2022-blake3-aes-128-gcm", "password": $password} }
+     | if $current == null then .settings.network = "tcp,udp"
+       elif ($current.settings | has("network")) then .settings.network = $current.settings.network
+       else . end' <<< "${current:-null}"
 }
 
 generate_reality_keys() {
@@ -1089,19 +1093,26 @@ install_dual() {
     run_install_dual "$vless_port" "$vless_uuid" "$vless_domain" "$ss_port" "$ss_password"
 }
 
+installed_core_version() {
+    local output version
+    [[ -f "$xray_binary_path" && -x "$xray_binary_path" && ! -L "$xray_binary_path" ]] || return 1
+    output=$("$xray_binary_path" version 2>/dev/null) || return 1
+    version=$(awk 'NR == 1 && $1 == "Xray" {print $2; exit}' <<< "$output") || return 1
+    normalize_version "$version"
+}
+
 update_xray() {
     validate_install_paths || return 1
     [[ -f "$xray_binary_path" && -f /etc/systemd/system/xray.service ]] || {
         error "Xray 核心或主服务单元缺失，拒绝更新。"; return 1;
     }
     info "正在检查最新版本..."
-    local current_version latest_version config
+    local current_version latest_version installed_version ordered_versions config
     config=$(load_config "$xray_config_path") || return 1
     validate_config_ports "$config" || return 1
-    current_version=$("$xray_binary_path" version 2>/dev/null | awk 'NR == 1 {print $2; exit}') || {
+    current_version=$(installed_core_version) || {
         error "获取当前版本号失败。"; return 1;
     }
-    current_version=$(normalize_version "$current_version" || true)
     latest_version=$(curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 \
         https://api.github.com/repos/XTLS/Xray-core/releases/latest | jq -er '.tag_name // empty') || {
         error "获取最新版本号失败。"; return 1;
@@ -1110,9 +1121,20 @@ update_xray() {
     [[ -n "$current_version" && -n "$latest_version" ]] || { error "获取版本号失败。"; return 1; }
     info "当前版本: ${cyan}${current_version}${none}，最新版本: ${cyan}${latest_version}${none}"
     if [[ "$current_version" == "$latest_version" ]]; then success "您的 Xray 已是最新版本。"; return 0; fi
+    # Match the pinned installer's ordering before using its explicit version path.
+    ordered_versions=$(LC_ALL=C sort -V <<< "$current_version"$'\n'"$latest_version") || return 1
+    if [[ "${ordered_versions%%$'\n'*}" != "$current_version" ]]; then
+        info "当前核心版本高于最新稳定版，不降级。"
+        return 0
+    fi
     begin_transaction || return 1
     local failed=false
-    run_core_install --no-update-service || failed=true
+    run_core_install --no-update-service --version "v$latest_version" || failed=true
+    if [[ "$failed" == false ]] &&
+       { ! installed_version=$(installed_core_version) || [[ "$installed_version" != "$latest_version" ]]; }; then
+        error "安装后的核心版本不符（预期 $latest_version，实际 ${installed_version:-未知}），正在回滚。"
+        failed=true
+    fi
     if [[ "$failed" == false ]] &&
        { [[ ! -f "$xray_config_path" ]] || ! "$xray_binary_path" run -test -config "$xray_config_path"; }; then
         error "新核心无法加载现有配置，正在回滚。"
@@ -1369,10 +1391,8 @@ apply_config_and_restart() {
     if "$config_was_active"; then info "应用配置将重启整个 Xray，影响所有协议。"
     else info "Xray 原为停止状态，仅保存配置，不自动启动服务。"; fi
     if ! "$config_was_active" || restart_xray; then
-        config_written=false
-        [[ -z "$config_backup" ]] || rm -f "$config_backup" || return 1
-        config_backup=""
-        return 0
+        commit_transaction
+        return $?
     fi
     warning "新配置未能启动，正在恢复旧配置..."
     if rollback_config_and_restart; then
@@ -1406,10 +1426,7 @@ rollback_config_and_restart() {
         error "旧配置重启失败，保留恢复材料: $config_backup"
         return 1
     fi
-    rm -f "$config_backup" || return 1
-    config_backup=""
-    config_written=false
-    recovery_pending=false
+    commit_transaction
 }
 
 view_xray_log() {

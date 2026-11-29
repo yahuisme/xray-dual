@@ -345,7 +345,10 @@ if write_config "[$s]"; then exit 1; fi
         self.run_shell('''STATE=inactive
 printf '{}' > "$xray_config_path"
 mkdir "$CASE/systemd/xray.service.d"; printf override > "$CASE/systemd/xray.service.d/custom.conf"
-execute_official_script() { printf 'official %s\\n' "$*" >> "$CASE/calls"; return 0; }
+execute_official_script() {
+ printf 'official %s\\n' "$*" >> "$CASE/calls"
+ if [[ "$1" == install ]]; then sed -i 's/Xray 1[.]0[.]0/Xray 2.0.0/' "$xray_binary_path"; fi
+}
 update_xray || exit 1
 [[ "$STATE" == inactive && -z "$transaction_backup" && $(< "$CASE/systemd/xray.service.d/custom.conf") == override ]]
 grep -q -- '--no-update-service' "$CASE/calls"
@@ -1442,6 +1445,36 @@ if grep -q '^official' "$CASE/calls" 2>/dev/null; then exit 82; fi
 [[ -z "$transaction_backup" ]]
 ''')
 
+    def test_update_binds_selected_version_and_rolls_back_mismatch(self):
+        self.run_shell(r'''
+printf '{}' > "$xray_config_path"
+cp "$xray_binary_path" "$CASE/old-core"
+execute_official_script() {
+ printf 'official %s\n' "$*" >> "$CASE/calls"
+ if [[ "$1" == install ]]; then sed -i "s/Xray 1\.0\.0/Xray $INSTALLED/" "$xray_binary_path"; fi
+}
+for INSTALLED in 1.0.0 3.0.0; do
+ if update_xray > "$CASE/update" 2>&1; then exit 80; fi
+ grep -Fq '安装后的核心版本不符' "$CASE/update" || exit 81
+ cmp "$CASE/old-core" "$xray_binary_path" || exit 82
+ [[ "$STATE" == active && -z "$transaction_backup" ]] || exit 83
+done
+INSTALLED=2.0.0
+update_xray > "$CASE/update" 2>&1 || exit 84
+grep -Fqx 'official install --without-geodata --no-update-service --version v2.0.0' "$CASE/calls" || exit 85
+[[ $("$xray_binary_path" version) == 'Xray 2.0.0' ]] || exit 86
+''')
+
+    def test_update_keeps_newer_installed_core(self):
+        self.run_shell(r'''
+printf '{}' > "$xray_config_path"
+sed -i 's/Xray 1\.0\.0/Xray 10.0.0/' "$xray_binary_path"
+update_xray > "$CASE/update" 2>&1 || exit 80
+grep -Fq '不降级' "$CASE/update" || exit 81
+! grep -q '^official\|^systemctl restart' "$CASE/calls" || exit 82
+[[ $("$xray_binary_path" version) == 'Xray 10.0.0' ]] || exit 83
+''')
+
     def test_information_helpers_and_main_help_without_entrypoint(self):
         source = SOURCE.read_text()
         main = re.search(r'^main\(\) \{\n.*?^\}', source, re.M | re.S)
@@ -1553,7 +1586,11 @@ if command bash unit.sh; then exit 84; fi
     def test_update_rolls_back_if_configuration_disappears(self):
         self.run_shell(r'''
 printf '{}' > "$xray_config_path"
-execute_official_script() { rm -f "$xray_config_path"; touch installer-called; }
+execute_official_script() {
+ rm -f "$xray_config_path"
+ sed -i 's/Xray 1[.]0[.]0/Xray 2.0.0/' "$xray_binary_path"
+ touch installer-called
+}
 if update_xray; then exit 80; fi
 [[ -e installer-called && $(< "$xray_config_path") == '{}' && "$STATE" == active && -z "$transaction_backup" ]] || exit 81
 ''')
@@ -1643,6 +1680,55 @@ for port in 8388 8389; do
  run_install_ss "$port" "$KEY" || exit 80
  [[ -e "$CASE/cleanup-failed" && -z "$transaction_backup" && "$config_written" == false ]] || exit 81
  jq -e --argjson port "$port" '.inbounds[0].port == $port' "$xray_config_path" || exit 82
+done
+''')
+
+    def test_completed_config_cleanup_failure_does_not_block_retry(self):
+        self.run_shell(r'''
+printf '{}' > "$xray_config_path"
+rm() {
+ if [[ "$*" == *config.json.rollback.* ]]; then touch "$CASE/cleanup-failed"; return 1; fi
+ command rm "$@"
+}
+for port in 8388 8389; do
+ s=$(build_ss_inbound "$port" "$KEY")
+ write_config "[$s]" || exit 80
+ apply_config_and_restart || exit 81
+ [[ -e "$CASE/cleanup-failed" && -z "$config_backup" && "$config_written" == false ]] || exit 82
+ jq -e --argjson port "$port" '.inbounds[0].port == $port' "$xray_config_path" || exit 83
+done
+''')
+
+    def test_config_rollback_cleanup_failure_does_not_block_retry(self):
+        self.run_shell(r'''
+printf '{}' > "$xray_config_path"
+s=$(build_ss_inbound 8388 "$KEY")
+write_config "[$s]" || exit 80
+restart_xray() { if [[ $(< "$xray_config_path") != '{}' ]]; then return 1; fi; touch "$CASE/old-restarted"; }
+rm() {
+ if [[ "$*" == *config.json.rollback.* ]]; then touch "$CASE/cleanup-failed"; return 1; fi
+ command rm "$@"
+}
+if apply_config_and_restart; then exit 81; fi
+[[ $(< "$xray_config_path") == '{}' && -e "$CASE/old-restarted" && -e "$CASE/cleanup-failed" ]] || exit 82
+[[ -z "$config_backup" && "$config_written" == false && "$recovery_pending" == false ]] || exit 83
+write_config "[$s]" || exit 84
+''')
+
+    def test_new_ss_defaults_to_tcp_udp_and_reinstall_preserves_network(self):
+        self.run_shell(r'''
+s=$(build_ss_inbound 8388 "$KEY")
+jq -e '.settings.network == "tcp,udp"' <<< "$s" || exit 80
+for mode in tcp udp missing; do
+ jq -n --argjson s "$s" --arg mode "$mode" '{inbounds:[$s | .settings.users = [{password:"old-fixture-user-key"}] | if $mode == "missing" then del(.settings.network) else .settings.network = $mode end]}' > "$xray_config_path"
+ jq() {
+   if [[ "$*" == *old-fixture-user-key* ]]; then printf forbidden > "$CASE/old-key-in-args"; return 90; fi
+   command jq "$@"
+ }
+ rebuilt=$(build_ss_inbound 8389 "$KEY") || { [[ ! -e "$CASE/old-key-in-args" ]] || exit 82; exit 83; }
+ [[ ! -e "$CASE/old-key-in-args" ]] || exit 82
+ unset -f jq
+ jq -e --arg mode "$mode" 'if $mode == "missing" then (.settings | has("network") | not) else .settings.network == $mode end' <<< "$rebuilt" || exit 81
 done
 ''')
 
