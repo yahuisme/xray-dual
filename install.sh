@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.11.29
+# 版本: v26.12.04
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.11.29"
+readonly SCRIPT_VERSION="v26.12.04"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -282,7 +282,8 @@ normalize_version() {
 
 render_config() {
     local existing_config="$1" inbounds_json="$2"
-    jq -n --argjson inbounds "$inbounds_json" --argjson existing "$existing_config" '
+    # Pass full JSON via stdin: managed users and routing rules can exceed argv limits.
+    jq -s '
     def managed_vless:
         .protocol == "vless" and (.tag == "xray-dual-vless" or
         (.tag == null and .listen == "0.0.0.0" and
@@ -303,7 +304,8 @@ render_config() {
             | .streamSettings.realitySettings.target = (.streamSettings.realitySettings.target // .streamSettings.realitySettings.dest)
             | del(.streamSettings.realitySettings.dest)
         else . end;
-    $existing
+    if length != 2 or (.[1] | type) != "array" then error("expected configuration and inbound array") else . end
+    | . as [$existing, $inbounds] | $existing
     | if type != "object" then error("configuration must be an object") else . end
     | if ((.inbounds // []) | type) != "array" then error("inbounds must be an array") else . end
     | .inbounds = (((.inbounds // []) | map(select(
@@ -324,7 +326,7 @@ render_config() {
                 else . end |
                 del(.targetStrategy, .settings.targetStrategy, .settings.domainStrategy)
             else . end)
-        end)'
+        end)' <<< "$existing_config"$'\n'"$inbounds_json"
 }
 
 write_config() {
@@ -542,7 +544,8 @@ run_core_install() {
     info "正在下载并安装 Xray 核心..."
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
     # install-geodata 重复；统一由 install-geodata 负责，失败即终止。
-    if ! execute_official_script "install" "--without-geodata" "$@"; then
+    # 日志不在事务快照中，新装默认使用 journal，不改动自定义日志。
+    if ! execute_official_script install --without-geodata --without-logfiles "$@"; then
         error "Xray 核心安装失败！"
         return 1
     fi
@@ -599,27 +602,29 @@ validate_config_ports() {
 }
 
 check_config_port_for() {
-    local port="$1" protocol="$2" also_replaced="${3:-}" current other='' tag existing retained candidate
+    local port="$1" protocol="$2" current="$3" other="$4" tag existing candidate
     [[ -f "$xray_config_path" ]] || return 0
-    current=$(get_managed_inbound "$protocol") || return 1
-    if [[ -n "$also_replaced" ]]; then other=$(get_managed_inbound "$also_replaced") || return 1; fi
     case "$protocol" in vless) tag=xray-dual-vless ;; shadowsocks) tag=xray-dual-ss ;; *) return 1 ;; esac
     existing=$(load_config "$xray_config_path") || return 1
-    retained=$(jq -c --argjson old "${current:-null}" --argjson other "${other:-null}" '.inbounds |= ((. // []) | map(select(. != $old and . != $other)))' <<< "$existing") || return 1
-    candidate=$(jq -c --arg tag "$tag" --argjson port "$port" '.inbounds += [{tag:$tag,port:$port}]' <<< "$retained") || return 1
+    candidate=$(jq -cs --arg tag "$tag" --argjson port "$port" '
+        . as [$config, $old, $other] | $config
+        | .inbounds |= (((. // []) | map(select(. != $old and . != $other))) + [{tag:$tag,port:$port}])
+        ' <<< "$existing"$'\n'"${current:-null}"$'\n'"${other:-null}") || return 1
     validate_config_ports "$candidate"
 }
 
 # 端口可用，或与当前托管 inbound 端口相同（覆盖重装场景）
 is_port_available_for() {
-    local port="$1" protocol="$2" also_replaced="${3:-}" current other='' status=0
+    local port="$1" protocol="$2" also_replaced="${3:-}" current other='' current_port other_port='' status=0
     is_valid_port "$port" || return 1
-    check_config_port_for "$port" "$protocol" "$also_replaced" || return 1
-    current=$(get_managed_inbound "$protocol" 2>/dev/null | jq -r '.port // empty' 2>/dev/null) || return 1
-    if [[ -n "$also_replaced" ]]; then other=$(get_managed_inbound "$also_replaced" | jq -r '.port // empty') || return 1; fi
+    current=$(get_managed_inbound "$protocol") || return 1
+    if [[ -n "$also_replaced" ]]; then other=$(get_managed_inbound "$also_replaced") || return 1; fi
+    check_config_port_for "$port" "$protocol" "$current" "$other" || return 1
+    current_port=$(jq -r '.port // empty' <<< "$current") || return 1
+    if [[ -n "$other" ]]; then other_port=$(jq -r '.port // empty' <<< "$other") || return 1; fi
     is_port_available "$port" || status=$?
     [[ "$status" != 2 ]] || return 2
-    [[ "$port" == "$current" || "$port" == "$other" ]] && return 0
+    [[ "$port" == "$current_port" || "$port" == "$other_port" ]] && return 0
     return "$status"
 }
 
@@ -771,18 +776,121 @@ read_enablement() {
 
 validate_install_paths() {
     local path
-    for path in "${xray_config_path%/*}" /usr/local/share/xray /var/log/xray; do
+    for path in "${xray_config_path%/*}" /usr/local/share/xray; do
         if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
             error "安装目录不是普通目录，未调用安装器: $path"
             return 1
         fi
     done
-    for path in "$xray_binary_path" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat /var/log/xray/*.log; do
+    for path in "$xray_binary_path" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat; do
         if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
             error "安装写入目标不是普通文件，未调用安装器: $path"
             return 1
         fi
     done
+}
+
+service_account() {
+    local user group
+    user=$(systemctl show xray -p User 2>/dev/null) || return 1
+    group=$(systemctl show xray -p Group 2>/dev/null) || return 1
+    [[ "$user" = User=* && "$group" = Group=* && "$user$group" != *$'\n'* ]] || return 1
+    user=${user#User=}; group=${group#Group=}
+    user=${user:-root}; group=${group:-$(id -gn "$user")}
+    id "$user" >/dev/null 2>&1 && getent group "$group" >/dev/null 2>&1 || return 1
+    printf '%s:%s\n' "$user" "$group"
+}
+
+repair_log_paths() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        error "核心缺失，需 Python 3 校验保留的配置；请安装 python3 后重试。"
+        return 1
+    fi
+    # Preserve duplicate keys and reject jq's nonstandard numeric literals.
+    if ! python3 -I - "$1" 2>/dev/null <<'PY'
+import json
+import sys
+
+class Object(list):
+    pass
+
+def invalid_constant(value):
+    raise ValueError(value)
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    config = json.load(source, object_pairs_hook=Object, parse_constant=invalid_constant)
+if not isinstance(config, Object):
+    raise ValueError("expected one config object")
+for key, log in config:
+    if key.casefold() != "log" or log is None:
+        continue
+    if not isinstance(log, Object):
+        raise ValueError("invalid log settings")
+    for name, path in log:
+        if name.casefold() not in ("access", "error") or path in (None, "", "none"):
+            continue
+        if not isinstance(path, str) or "\0" in path:
+            raise ValueError("invalid log path")
+        print(json.dumps(path))
+PY
+    then
+        error "核心缺失，无法核对日志设置。请先将现有配置修正为单个有效 JSON 对象后重试。"
+        return 1
+    fi
+}
+
+validate_retained_file_logs() {
+    local paths entry path account workdir='' has_log
+    load_config "$1" >/dev/null || return 1
+    if [[ ! -f "$xray_binary_path" ]]; then
+        paths=$(repair_log_paths "$1") || return 1
+    else
+        has_log=$(jq -n --stream 'any(inputs; (.[0][0] // "" | ascii_downcase) == "log")' "$1") || return 1
+        [[ "$has_log" == true ]] || return 0
+        # Dump original bytes to retain Xray's duplicate-key semantics; it opens no logs.
+        if ! paths=$(env -u xray.location.confdir -u XRAY_LOCATION_CONFDIR -u xray.json.strict -u XRAY_JSON_STRICT \
+            "$xray_binary_path" run -dump -config "$1" 2>/dev/null | jq -cs '
+            if length != 1 or (.[0] | type) != "object" then error("expected one config object") else .[0] end
+            | (.log // {})
+            | if ((.logLevel // "") | ascii_downcase) == "none" then empty else (.access, .error) end
+            | select(. != null and . != "" and . != "none")
+            | if type != "string" or index("\u0000") != null then error("invalid log path") else . end
+            ' 2>/dev/null); then
+            error "无法读取现有 Xray 配置中的日志设置，未继续操作。"
+            return 1
+        fi
+    fi
+    [[ -n "$paths" ]] || return 0
+    account=$(service_account) || { error "无法确定 Xray 服务用户及主组，未继续操作。"; return 1; }
+    while IFS= read -r entry; do
+        IFS= read -r -d '' path < <(jq -j '., "\u0000"' <<< "$entry") || return 1
+        if [[ "$path" != /* && -z "$workdir" ]]; then
+            if ! workdir=$(systemctl show xray -p WorkingDirectory 2>/dev/null) ||
+               [[ "$workdir" != WorkingDirectory=* || "$workdir" == *$'\n'* ]]; then
+                error "无法读取 Xray 服务工作目录，未继续操作。"
+                return 1
+            fi
+            workdir=${workdir#WorkingDirectory=}; workdir=${workdir:-/}
+            [[ "$workdir" != '~' ]] || workdir=$(getent passwd "${account%:*}" | cut -d: -f6)
+            if [[ "$workdir" != /* ]]; then error "无法确定 Xray 服务工作目录，未继续操作。"; return 1; fi
+        fi
+        # Check ordinary files or a creatable name as the service user/group.
+        # Do not open or create logs, or try to emulate a custom unit sandbox.
+        # shellcheck disable=SC2016 # The child shell expands its own arguments.
+        if ! setpriv --reuid "${account%:*}" --regid "${account#*:}" --clear-groups --no-new-privs -- bash -c '
+            path=$1
+            [[ "$path" == /* ]] || path=${2%/}/$path
+            if [[ -e "$path" || -L "$path" ]]; then
+                [[ -w "$path" && ( -f "$path" || "$path" -ef /dev/null ) ]]
+            else
+                dir=${path%/*}; dir=${dir:-/}
+                [[ "$path" != */ && -d "$dir" && -w "$dir" && -x "$dir" ]]
+            fi
+            ' bash "$path" "$workdir"; then
+            error "Xray 日志目标不可写：$path。请修复日志目录或服务用户权限后重试；未继续操作。"
+            return 1
+        fi
+    done <<< "$paths"
 }
 
 begin_transaction() {
@@ -801,6 +909,10 @@ begin_transaction() {
                 return 1
             fi
         done
+    fi
+    # Reinstall also retains the old config until core installation succeeds.
+    if [[ -e "$xray_config_path" || -L "$xray_config_path" ]]; then
+        validate_retained_file_logs "$xray_config_path" || return 1
     fi
     transaction_paths=("$xray_binary_path" /usr/local/share/xray/geoip.dat /usr/local/share/xray/geosite.dat
         "$xray_config_path" "${xray_config_path}.bak" /root/xray_subscription_info.txt

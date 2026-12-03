@@ -62,7 +62,7 @@ xray_config_path="$CASE/etc/config.json"; xray_binary_path="$CASE/bin/xray"
 config_written=false; config_backup=''; transaction_backup=''
 mkdir -p "$CASE/etc" "$CASE/bin" "$CASE/share" "$CASE/systemd" "$CASE/proc/123" "$CASE/ipv6/conf/all"
 printf 0 > "$CASE/ipv6/conf/all/disable_ipv6"
-printf '%s\n' '#!/bin/bash' 'case "$1" in version) echo "Xray 1.0.0";; run) exit 0;; x25519) echo "Password: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";; esac' > "$xray_binary_path"
+printf '%s\n' '#!/bin/bash' 'case "$1" in version) echo "Xray 1.0.0";; run) if [[ "$2" == -dump ]]; then jq ".log.logLevel = .log.loglevel" -- "$4"; fi;; x25519) echo "Password: BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";; esac' > "$xray_binary_path"
 chmod +x "$xray_binary_path"
 ln -s "$xray_binary_path" "$CASE/proc/123/exe"
 printf old-unit > "$CASE/systemd/xray.service"
@@ -127,6 +127,28 @@ printf '%s' "$existing" > "$xray_config_path"
 s=$(build_ss_inbound 8388 "$KEY")
 write_config "[$v,$s]" || exit 1
 jq -e --argjson custom "$custom" '.dns.servers==["1.1.1.1"] and (.inbounds|length)==3 and .inbounds[0]==$custom and .inbounds[1].settings.users[1].email=="extra" and (.inbounds[1].settings|has("clients")|not) and .inbounds[1].streamSettings.method=="raw" and (.inbounds[1].streamSettings|has("network")|not) and .inbounds[1].streamSettings.realitySettings.target=="www.sega.com:443" and (.inbounds[1].streamSettings.realitySettings|has("dest")|not) and .inbounds[1].streamSettings.sockopt.tcpFastOpen' "$xray_config_path"
+''')
+
+    def test_large_config_survives_port_checks_and_config_write(self):
+        self.run_shell(r'''
+v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
+s=$(build_ss_inbound 8388 "$KEY")
+limit=$(($(getconf PAGESIZE) * 32))
+users=$((limit / 44 + 1))
+jq -cn --argjson v "$v" --argjson s "$s" --argjson count "$users" '{inbounds:[
+    ($v | .settings.users += [range($count) | {id:("00112233-4455-4677-8899-" + ("000000000000"+tostring)[-12:])}]),
+    $s, {tag:"custom",protocol:"socks",port:9000}]}' > "$xray_config_path"
+[[ $(wc -c < "$xray_config_path") -gt "$limit" ]] || exit 80
+for protocol in vless shadowsocks; do
+    if is_port_available_for 9000 "$protocol" > "$CASE/conflict" 2>&1; then exit 81; fi
+    grep -q '托管端口与现有 inbound 冲突' "$CASE/conflict" || { cat "$CASE/conflict" >&2; exit 82; }
+done
+is_port_available_for 8389 shadowsocks || exit 83
+STATE=inactive
+modify_ss_config <<< $'8389\n' || exit 84
+jq -e --argjson count "$((users + 1))" 'any(.inbounds[]; .tag=="custom" and .port==9000) and
+    any(.inbounds[]; .tag=="xray-dual-vless" and (.settings.users | length)==$count) and
+    any(.inbounds[]; .tag=="xray-dual-ss" and .port==8389)' "$xray_config_path"
 ''')
 
     def test_freedom_migrates_to_official_socket_strategy(self):
@@ -1461,7 +1483,7 @@ for INSTALLED in 1.0.0 3.0.0; do
 done
 INSTALLED=2.0.0
 update_xray > "$CASE/update" 2>&1 || exit 84
-grep -Fqx 'official install --without-geodata --no-update-service --version v2.0.0' "$CASE/calls" || exit 85
+grep -Fqx 'official install --without-geodata --without-logfiles --no-update-service --version v2.0.0' "$CASE/calls" || exit 85
 [[ $("$xray_binary_path" version) == 'Xray 2.0.0' ]] || exit 86
 ''')
 
@@ -1616,7 +1638,7 @@ apply_config_and_restart || exit 82
 ''')
 
     def test_install_and_update_refuse_upstream_writes_through_linked_directories(self):
-        for directory in ('share', 'log', 'etc'):
+        for directory in ('share', 'etc'):
             with self.subTest(directory=directory):
                 self.run_shell('TARGET=' + directory + r'''
 printf '{}' > "$xray_config_path"
@@ -1633,6 +1655,141 @@ grep -q '安装目录不是普通目录' update.log
 [[ ! -e cache-requested && ! -e latest-requested ]] || { echo 'unsafe path checked after cache or release lookup'; exit 84; }
 [[ -z "$transaction_backup" && $(< "$CASE/external/untouched") == KEEP ]] || exit 82
 if [[ -e "$CASE/calls" ]] && grep -q '^official' "$CASE/calls"; then exit 83; fi
+''')
+
+    @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for native log parsing')
+    def test_retained_file_logs_are_checked_before_core_changes(self):
+        self.run_shell(r'''
+RUN=$CASE; CONFIG=$xray_config_path
+fixture_core() {
+    printf '#!/bin/sh\nif [ "$2" = -dump ]; then exec "%s" "$@"; fi\nprintf "Xray %s (fixture)\\n"\n' "$XRAY_TEST_BINARY" "$1" > "$xray_binary_path"
+    chmod +x "$xray_binary_path"
+}
+fixture_core 1.0.0
+LOG_ACTIVE_STATE=active
+systemctl() {
+ case "$*" in
+  'show xray -p ActiveState') echo "ActiveState=$LOG_ACTIVE_STATE";;
+  'show xray -p User') echo "User=$log_user";;
+  'show xray -p Group') echo "Group=$log_group";;
+  'show xray -p WorkingDirectory') echo WorkingDirectory=/proc/self/cwd/work;;
+  'is-enabled xray') echo enabled;;
+  'stop xray'|'restart xray') touch service-mutations;;
+ esac
+}
+mktemp() { touch snapshot-attempted; command mktemp "$@"; }
+execute_official_script() {
+ if [[ $1 == install ]]; then
+  touch installer-reached; systemctl stop xray
+  fixture_core 2.0.0
+ fi
+}
+restart_xray() { systemctl restart xray; }
+write_config() { config_written=true; }
+invoke() {
+ if [[ $1 == update ]]; then
+  fixture_core 1.0.0
+  update_xray
+ else run_install_ss 8388 "$KEY"; fi
+}
+
+mkdir -p "$RUN/work/custom"
+chmod 711 "$RUN" "$RUN/work"
+log_user=$(id -un); log_group=$(id -gn)
+if [[ $EUID == 0 ]]; then log_user=nobody; log_group=$(id -gn nobody); fi
+command chgrp "$log_group" work/custom
+chmod 770 work/custom
+printf KEEP > work/custom/existing.log
+command chgrp "$log_group" work/custom/existing.log
+for caller in update reinstall; do
+ for scenario in existing creatable journal disabled null_sink missing mixed_case exact_duplicate unwritable directory; do
+  rm -f snapshot-attempted installer-reached service-mutations
+  chmod 660 work/custom/existing.log
+  access=none; err=''; level=warning
+  case "$scenario" in
+   existing) access=custom/existing.log;;
+   creatable) err=custom/new.log;;
+   disabled) access=gone/access.log; level=NoNe;;
+   null_sink) err=/dev/null;;
+   missing|mixed_case|exact_duplicate) access=/proc/self/cwd/gone/access.log;;
+   unwritable) err=custom/existing.log; chmod 440 work/custom/existing.log;;
+   directory) err=custom/;;
+  esac
+  jq -n --arg a "$access" --arg e "$err" --arg l "$level" '{log:{access:$a,error:$e,loglevel:$l}}' > "$CONFIG"
+  case "$scenario" in
+   mixed_case) printf '{"log":{"access":"%s"},"Log":{"loglevel":"warning"}}\n' "$access" > "$CONFIG";;
+   exact_duplicate) printf '{"log":{"access":"%s"},"log":{"loglevel":"warning"}}\n' "$access" > "$CONFIG";;
+  esac
+  if invoke "$caller" > outcome 2>&1; then status=0; else status=$?; fi
+  case "$scenario" in
+   missing|mixed_case|exact_duplicate|unwritable|directory)
+    if [[ $status == 0 || -e snapshot-attempted || -e installer-reached || -e service-mutations ]] ||
+       ! grep -Fq '日志目标不可写' outcome || ! grep -Fq -- "${err:-$access}" outcome; then
+      printf '%s %s: did not refuse log destination before snapshot/stop (status %s)\n' "$caller" "$scenario" "$status" >&2
+      cat outcome >&2; exit 81
+    fi;;
+   *) [[ $status == 0 && -f installer-reached && -f snapshot-attempted ]] || { cat outcome >&2; exit 82; }
+      printf '%s %s: reached installer\n' "$caller" "$scenario";;
+  esac
+  [[ $(<work/custom/existing.log) == KEEP && ! -e work/custom/new.log && ! -e gone ]]
+ done
+done
+
+LOG_ACTIVE_STATE=inactive
+for prior in journal writable duplicate_missing invalid_with_log invalid_without_log; do
+ rm -f "$xray_binary_path" snapshot-attempted installer-reached service-mutations
+ case "$prior" in
+  journal) printf '{"log":{"loglevel":"warning"}}\n' > "$CONFIG";;
+  writable) printf '{"log":{"access":"custom/existing.log"}}\n' > "$CONFIG";;
+  duplicate_missing) printf '{"log":{"Acceſs":"/proc/self/cwd/gone/access.log"},"log":{"loglevel":"warning"}}\n' > "$CONFIG";;
+  invalid_with_log) printf '{"log":{"loglevel":"warning"},"extra":NaN}\n' > "$CONFIG";;
+  invalid_without_log) printf '{"extra":+1}\n' > "$CONFIG";;
+ esac
+ if [[ "$prior" == invalid_* ]]; then
+  if invoke reinstall > outcome 2>&1; then cat outcome >&2; exit 87; fi
+  grep -Fq '单个有效 JSON 对象' outcome || { cat outcome >&2; exit 88; }
+  [[ ! -e installer-reached && ! -e snapshot-attempted && ! -e service-mutations && ! -e "$xray_binary_path" ]] || exit 89
+ elif [[ "$prior" == duplicate_missing ]]; then
+  if invoke reinstall > outcome 2>&1; then exit 84; fi
+  grep -Fq '日志目标不可写' outcome || { cat outcome >&2; exit 85; }
+  [[ ! -e installer-reached && ! -e snapshot-attempted && ! -e service-mutations && ! -e "$xray_binary_path" ]]
+ else
+  invoke reinstall > outcome 2>&1 || { cat outcome >&2; exit 86; }
+  [[ -f installer-reached && -f snapshot-attempted && -x "$xray_binary_path" ]]
+ fi
+done
+''')
+
+    def test_install_and_update_leave_custom_logs_outside_transaction(self):
+        self.run_shell(r'''
+execute_official_script() {
+    case "$1" in
+        install)
+            if [[ " $* " != *' --without-logfiles '* ]]; then
+                if [[ -d "$CASE/log" ]]; then chmod 600 "$CASE/log/custom.log"
+                else mkdir "$CASE/log"; fi
+            fi
+            printf '%s\n' '#!/bin/bash' 'echo "Xray 2.0.0"' > "$xray_binary_path"
+            chmod +x "$xray_binary_path" ;;
+        install-geodata) touch "$CASE/geodata"; return 1 ;;
+        *) exit 99 ;;
+    esac
+}
+STATE=inactive
+cp -p "$xray_binary_path" "$CASE/original"
+printf '{}' > "$xray_config_path"
+if run_install_ss 8388 "$KEY"; then exit 80; fi
+[[ -e "$CASE/geodata" && ! -e "$CASE/log" && -z "$transaction_backup" ]] || exit 81
+cmp "$CASE/original" "$xray_binary_path"
+mkdir "$CASE/custom-logs"
+printf KEEP > "$CASE/custom-logs/custom.log"
+chmod 640 "$CASE/custom-logs/custom.log"
+ln -s "$CASE/custom-logs" "$CASE/log"
+rm "$CASE/geodata"
+if update_xray; then exit 82; fi
+[[ -e "$CASE/geodata" && -L "$CASE/log" && -z "$transaction_backup" ]] || exit 83
+[[ $(stat -c %a "$CASE/custom-logs/custom.log") == 640 && $(< "$CASE/custom-logs/custom.log") == KEEP ]]
+cmp "$CASE/original" "$xray_binary_path"
 ''')
 
     def test_linked_core_rejected_before_version_probe(self):
