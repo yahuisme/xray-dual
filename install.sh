@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.04
+# 版本: v26.12.13
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.04"
+readonly SCRIPT_VERSION="v26.12.13"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -97,7 +97,7 @@ is_valid_ipv4() {
 }
 
 get_public_ip() {
-    local ip probe family staged config_dir="${xray_config_path%/*}"
+    local ip probe family staged config_dir="${xray_config_path%/*}" required="${1:-}"
     if [[ -L "$config_dir" || ( -e "$config_dir" && ! -d "$config_dir" ) ]]; then
         error "配置目录不是普通目录，未读取或写入公网 IP 缓存: $config_dir"
         return 1
@@ -107,11 +107,13 @@ get_public_ip() {
     if [[ ! -L "$cache_file" && -f "$cache_file" && -r "$cache_file" &&
           -n "$(find "$cache_file" -mmin -1440 -print 2>/dev/null)" ]]; then
         ip=$(<"$cache_file") || ip=''
-        if is_valid_ipv4 "$ip" || is_valid_ipv6 "$ip"; then printf '%s\n' "$ip"; return 0; fi
+        if { [[ "$required" != 6 ]] && is_valid_ipv4 "$ip"; } ||
+           { [[ "$required" != 4 ]] && is_valid_ipv6 "$ip"; }; then printf '%s\n' "$ip"; return 0; fi
     fi
     for probe in 4:https://api.ipify.org 4:https://ip.sb 4:https://checkip.amazonaws.com \
                  6:https://api6.ipify.org 6:https://ip.sb; do
         family=${probe%%:*}
+        [[ -z "$required" || "$family" == "$required" ]] || continue
         ip=$(curl "-$family" --fail --silent --connect-timeout 3 --max-time 5 "${probe#*:}" 2>/dev/null) || continue
         "is_valid_ipv$family" "$ip" || continue
         # 缓存可选；原子替换缓存文件，不跟随旧链接。
@@ -130,14 +132,14 @@ pre_check() {
     if [ ! -f /etc/debian_version ]; then error "错误: 此脚本仅支持 Debian/Ubuntu 及其衍生系统。" && exit 1; fi
     if ! command -v jq &>/dev/null || ! command -v curl &>/dev/null ||
        ! command -v ss &>/dev/null || ! command -v openssl &>/dev/null ||
-       ! command -v sha256sum &>/dev/null || ! command -v pgrep &>/dev/null; then
+       ! command -v sha256sum &>/dev/null || ! command -v pgrep &>/dev/null || ! command -v setpriv >/dev/null 2>&1; then
         info "检测到缺失依赖，正在尝试自动安装..."
         DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y jq curl iproute2 openssl coreutils procps >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y jq curl iproute2 openssl coreutils procps util-linux >/dev/null 2>&1 || true
         if ! command -v jq &>/dev/null || ! command -v curl &>/dev/null ||
            ! command -v ss &>/dev/null || ! command -v openssl &>/dev/null ||
-           ! command -v sha256sum &>/dev/null || ! command -v pgrep &>/dev/null; then
-            error "依赖自动安装失败。请手动安装 jq curl iproute2 openssl coreutils procps 后重试。"
+           ! command -v sha256sum &>/dev/null || ! command -v pgrep &>/dev/null || ! command -v setpriv >/dev/null 2>&1; then
+            error "依赖自动安装失败。请手动安装 jq curl iproute2 openssl coreutils procps util-linux 后重试。"
             exit 1
         fi
         success "依赖安装成功。"
@@ -256,21 +258,34 @@ load_config() {
     printf '%s\n' "$config"
 }
 
+# Use the same index for reads and replacements. A legacy-shaped sibling
+# does not belong to us when an explicit tag exists.
+managed_jq() {
+    local filter="$1"; shift
+    jq "$@" '
+    def managed_index($protocol):
+        (if $protocol == "vless" then "xray-dual-vless"
+         elif $protocol == "shadowsocks" then "xray-dual-ss" else error("unknown protocol") end) as $tag
+        | to_entries
+        | map(select(.value.tag == $tag)) as $tagged
+        | if ($tagged | length) > 0 then $tagged else
+            map(select(.value | .tag == null and .protocol == $protocol and .listen == "0.0.0.0" and
+                (if $protocol == "shadowsocks" then .settings.method == "2022-blake3-aes-128-gcm"
+                 else (.settings.clients // .settings.users)[0].flow == "xtls-rprx-vision" and
+                      .streamSettings.security == "reality" and .streamSettings.realitySettings.shortIds[0] == "20220701" end)))
+          end
+        | if length > 1 or (length == 1 and .[0].value.protocol != $protocol)
+          then error($protocol + " 托管入站不唯一或标签冲突，请检查 tag") else .[0].key end;
+    '"$filter"
+}
+
 get_managed_inbound() {
-    local protocol="$1" config_file="${2:-$xray_config_path}" tag config
+    local protocol="$1" config_file="${2:-$xray_config_path}" config
     [[ -e "$config_file" || -L "$config_file" ]] || return 0
     config=$(load_config "$config_file") || return 1
-    case "$protocol" in
-        vless) tag="xray-dual-vless" ;;
-        shadowsocks) tag="xray-dual-ss" ;;
-        *) return 1 ;;
-    esac
-    jq -c --arg protocol "$protocol" --arg tag "$tag" 'first(.inbounds[]? | select(
-        .tag == $tag or
-        (.tag == null and .protocol == $protocol and .listen == "0.0.0.0" and
-         (($protocol == "vless" and (.settings.clients // .settings.users)[0].flow == "xtls-rprx-vision" and .streamSettings.security == "reality" and .streamSettings.realitySettings.shortIds[0] == "20220701") or
-          ($protocol == "shadowsocks" and .settings.method == "2022-blake3-aes-128-gcm")))
-    ))' <<< "$config" 2>/dev/null
+    # shellcheck disable=SC2016 # jq variables, not shell parameters.
+    managed_jq '(.inbounds // []) | managed_index($protocol) as $i |
+        if $i == null then empty else .[$i] end' -c --arg protocol "$protocol" <<< "$config"
 }
 
 normalize_version() {
@@ -283,14 +298,10 @@ normalize_version() {
 render_config() {
     local existing_config="$1" inbounds_json="$2"
     # Pass full JSON via stdin: managed users and routing rules can exceed argv limits.
-    jq -s '
-    def managed_vless:
-        .protocol == "vless" and (.tag == "xray-dual-vless" or
-        (.tag == null and .listen == "0.0.0.0" and
-         (.settings.clients // .settings.users)[0].flow == "xtls-rprx-vision" and
-         .streamSettings.security == "reality" and .streamSettings.realitySettings.shortIds[0] == "20220701"));
+    # shellcheck disable=SC2016 # jq variables, not shell parameters.
+    managed_jq '
     def modern_vless:
-        if managed_vless then
+        if .protocol == "vless" and (.tag == "xray-dual-vless" or .tag == null) then
             # Match core alias precedence: clients wins, method/target win.
             .settings.users = (.settings.clients // .settings.users)
             | del(.settings.clients)
@@ -308,11 +319,9 @@ render_config() {
     | . as [$existing, $inbounds] | $existing
     | if type != "object" then error("configuration must be an object") else . end
     | if ((.inbounds // []) | type) != "array" then error("inbounds must be an array") else . end
-    | .inbounds = (((.inbounds // []) | map(select(
-        .tag != "xray-dual-vless" and .tag != "xray-dual-ss" and
-        ((.tag == null and .protocol == "vless" and .listen == "0.0.0.0" and (.settings.clients // .settings.users)[0].flow == "xtls-rprx-vision" and .streamSettings.security == "reality" and .streamSettings.realitySettings.shortIds[0] == "20220701") | not) and
-        ((.tag == null and .protocol == "shadowsocks" and .listen == "0.0.0.0" and .settings.method == "2022-blake3-aes-128-gcm") | not)
-    ))) + ($inbounds | map(modern_vless)))
+    | .inbounds |= ((. // []) |
+        [managed_index("vless"), managed_index("shadowsocks")] as $owned |
+        [to_entries[] | select(.key as $i | $owned | index($i) == null) | .value] + ($inbounds | map(modern_vless)))
     | .log = (.log // {"loglevel": "warning"})
     | .outbounds = (if .outbounds == null
         then [{"protocol": "freedom", "settings": {}, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4v6"}}}]
@@ -326,7 +335,7 @@ render_config() {
                 else . end |
                 del(.targetStrategy, .settings.targetStrategy, .settings.domainStrategy)
             else . end)
-        end)' <<< "$existing_config"$'\n'"$inbounds_json"
+        end)' -s <<< "$existing_config"$'\n'"$inbounds_json"
 }
 
 write_config() {
@@ -379,53 +388,27 @@ write_config() {
         error "写入 Xray 配置文件失败！"
         return 1
     fi
+    local account
+    if ! account=$(service_account); then
+        rm -f "$tmp_config"
+        error "无法确定 Xray 服务账户及主组，未替换现有配置。"
+        return 1
+    fi
+    if ! chown "root:${account#*:}" "$tmp_config" || ! chmod 640 "$tmp_config"; then
+        rm -f "$tmp_config"
+        error "设置 Xray 配置权限失败，未替换现有配置。"
+        return 1
+    fi
+
     local test_log
     test_log=$(mktemp) || { rm -f "$tmp_config"; return 1; }
-    if ! "$xray_binary_path" run -test -config "$tmp_config" >"$test_log" 2>&1; then
+    if ! test_xray_config "$tmp_config" "$account" >"$test_log" 2>&1; then
         error "Xray 配置校验失败，未替换现有配置。"
         sed -n '1,40p' "$test_log" >&2 || true
         rm -f "$tmp_config" "$test_log"
         return 1
     fi
     rm -f "$test_log"
-
-    local service_user service_uid service_group service_property
-    if ! service_property=$(systemctl show xray -p User 2>/dev/null) ||
-       [[ "$service_property" != User=* || "$service_property" == *$'\n'* ]]; then
-        rm -f "$tmp_config"
-        error "无法读取 Xray 服务账户，未替换现有配置。"
-        return 1
-    fi
-    service_user=${service_property#User=}
-    [[ -n "$service_user" ]] || service_user=root
-    if ! service_property=$(systemctl show xray -p Group 2>/dev/null) ||
-       [[ "$service_property" != Group=* || "$service_property" == *$'\n'* ]]; then
-        rm -f "$tmp_config"
-        error "无法读取 Xray 服务组，未替换现有配置。"
-        return 1
-    fi
-    service_group=${service_property#Group=}
-    [[ -n "$service_group" ]] || service_group=$(id -g -n "$service_user" 2>/dev/null || true)
-    if service_uid=$(id -u -- "$service_user" 2>/dev/null) && [[ "$service_uid" =~ ^[0-9]+$ && -n "$service_group" ]] && getent group "$service_group" >/dev/null; then
-        if ! chown "root:$service_group" "$tmp_config" || ! chmod 640 "$tmp_config"; then
-            rm -f "$tmp_config"
-            error "设置 Xray 配置权限失败，未替换现有配置。"
-            return 1
-        fi
-    else
-        rm -f "$tmp_config"
-        error "无法解析 Xray 服务账户的主组，未替换现有配置。"
-        return 1
-    fi
-
-    # Require access via the configured user and primary group alone. setpriv
-    # --init-groups can add the passwd primary group even if Group= overrides it.
-    if [[ "$service_uid" != 0 ]] &&
-       ! setpriv --reuid "$service_user" --regid "$service_group" --clear-groups --no-new-privs -- test -r "$tmp_config"; then
-        rm -f -- "$tmp_config"
-        error "Xray 服务用户及主组须能遍历配置目录并读取配置（不依赖附加组），未替换现有配置。"
-        return 1
-    fi
 
     # Each write owns its rollback material; never consume a previous .bak.
     if [[ -f "$xray_config_path" ]]; then
@@ -541,15 +524,24 @@ execute_official_script() {
 }
 
 run_core_install() {
+    local expected="${1:-}" installed_version
+    local options=()
+    [[ ! -f /etc/systemd/system/xray.service ]] || options+=(--no-update-service)
+    [[ -z "$expected" ]] || options+=(--version "v$expected")
     info "正在下载并安装 Xray 核心..."
     # --without-geodata: 官方 install 默认已含 geodata 下载，与下方
     # install-geodata 重复；统一由 install-geodata 负责，失败即终止。
     # 日志不在事务快照中，新装默认使用 journal，不改动自定义日志。
-    if ! execute_official_script install --without-geodata --without-logfiles "$@"; then
+    if ! execute_official_script install --without-geodata --without-logfiles "${options[@]}"; then
         error "Xray 核心安装失败！"
         return 1
     fi
 
+    if [[ -n "$expected" ]] &&
+       { ! installed_version=$(installed_core_version) || [[ "$installed_version" != "$expected" ]]; }; then
+        error "安装后的核心版本不符（预期 $expected，实际 ${installed_version:-未知}），正在回滚。"
+        return 1
+    fi
     info "正在更新 GeoIP 和 GeoSite 数据文件..."
     if ! execute_official_script "install-geodata"; then
         error "Geo-data 更新失败！"
@@ -839,6 +831,30 @@ PY
     fi
 }
 
+service_workdir() {
+    local workdir
+    if ! workdir=$(systemctl show xray -p WorkingDirectory 2>/dev/null) ||
+       [[ "$workdir" != WorkingDirectory=* || "$workdir" == *$'\n'* ]]; then
+        error "无法读取 Xray 服务工作目录。"; return 1
+    fi
+    workdir=${workdir#WorkingDirectory=}; workdir=${workdir:-/}
+    [[ "$workdir" != '~' ]] || workdir=$(getent passwd "$1" | cut -d: -f6) || return 1
+    [[ "$workdir" == /* ]] || { error "无法确定 Xray 服务工作目录。"; return 1; }
+    printf '%s\n' "$workdir"
+}
+
+# run -test opens configured logs (0600), even before the service starts.
+test_xray_config() {
+    local account="${2:-}" workdir
+    [[ -f "$xray_binary_path" && ! -L "$xray_binary_path" && -x "$xray_binary_path" ]] || return 1
+    [[ -n "$account" ]] || account=$(service_account) || return 1
+    workdir=$(service_workdir "${account%:*}") || return 1
+    # shellcheck disable=SC2016 # Change directory after switching credentials.
+    setpriv --reuid "${account%:*}" --regid "${account#*:}" --clear-groups --no-new-privs -- \
+        env -u xray.location.confdir -u XRAY_LOCATION_CONFDIR -u xray.json.strict -u XRAY_JSON_STRICT \
+        bash -c 'cd -P -- "$1" && exec "$2" run -test -config "$3"' bash "$workdir" "$xray_binary_path" "$1"
+}
+
 validate_retained_file_logs() {
     local paths entry path account workdir='' has_log
     load_config "$1" >/dev/null || return 1
@@ -865,14 +881,7 @@ validate_retained_file_logs() {
     while IFS= read -r entry; do
         IFS= read -r -d '' path < <(jq -j '., "\u0000"' <<< "$entry") || return 1
         if [[ "$path" != /* && -z "$workdir" ]]; then
-            if ! workdir=$(systemctl show xray -p WorkingDirectory 2>/dev/null) ||
-               [[ "$workdir" != WorkingDirectory=* || "$workdir" == *$'\n'* ]]; then
-                error "无法读取 Xray 服务工作目录，未继续操作。"
-                return 1
-            fi
-            workdir=${workdir#WorkingDirectory=}; workdir=${workdir:-/}
-            [[ "$workdir" != '~' ]] || workdir=$(getent passwd "${account%:*}" | cut -d: -f6)
-            if [[ "$workdir" != /* ]]; then error "无法确定 Xray 服务工作目录，未继续操作。"; return 1; fi
+            workdir=$(service_workdir "${account%:*}") || return 1
         fi
         # Check ordinary files or a creatable name as the service user/group.
         # Do not open or create logs, or try to emulate a custom unit sandbox.
@@ -1065,7 +1074,7 @@ install_menu() {
     draw_menu_header
     if [[ -n "$vless_exists" && -n "$ss_exists" ]]; then
         success "您已安装 VLESS-Reality + Shadowsocks-2022 双协议。"
-        info '如需修改，请使用主菜单的“修改配置”选项。\n如需重装，请先“卸载”后，再重新“安装”。'
+        info '如需修改，请使用主菜单的“修改配置”选项。\n无需先卸载；重装参数见 bash xray-dual.sh install --help。'
         return
     elif [[ -n "$vless_exists" && -z "$ss_exists" ]]; then
         info "检测到您已安装 VLESS-Reality"
@@ -1219,7 +1228,7 @@ update_xray() {
         error "Xray 核心或主服务单元缺失，拒绝更新。"; return 1;
     }
     info "正在检查最新版本..."
-    local current_version latest_version installed_version ordered_versions config
+    local current_version latest_version ordered_versions config
     config=$(load_config "$xray_config_path") || return 1
     validate_config_ports "$config" || return 1
     current_version=$(installed_core_version) || {
@@ -1241,14 +1250,9 @@ update_xray() {
     fi
     begin_transaction || return 1
     local failed=false
-    run_core_install --no-update-service --version "v$latest_version" || failed=true
+    run_core_install "$latest_version" || failed=true
     if [[ "$failed" == false ]] &&
-       { ! installed_version=$(installed_core_version) || [[ "$installed_version" != "$latest_version" ]]; }; then
-        error "安装后的核心版本不符（预期 $latest_version，实际 ${installed_version:-未知}），正在回滚。"
-        failed=true
-    fi
-    if [[ "$failed" == false ]] &&
-       { [[ ! -f "$xray_config_path" ]] || ! "$xray_binary_path" run -test -config "$xray_config_path"; }; then
+       { [[ ! -f "$xray_config_path" ]] || ! test_xray_config "$xray_config_path"; }; then
         error "新核心无法加载现有配置，正在回滚。"
         failed=true
     fi
@@ -1299,13 +1303,14 @@ uninstall_xray() {
     if [[ -f "$xray_binary_path" && -d "$(dirname "$xray_config_path")" &&
           -f /etc/systemd/system/xray.service && -f /etc/systemd/system/xray@.service &&
           -d /etc/systemd/system/xray.service.d && -d /etc/systemd/system/xray@.service.d ]]; then
-        execute_official_script remove --purge || { error "Xray 卸载失败！"; return 1; }
+        # 官方 --purge 会删除共享的 logrotate@ 模板；仅完整安装清理整个配置目录。
+        execute_official_script remove || { error "Xray 卸载失败！"; return 1; }
+        rm -rf -- "${xray_config_path%/*}" || { error "清理 Xray 配置目录失败。"; return 1; }
     fi
     if [[ -f "$cache_file" || -L "$cache_file" ]]; then
         rm -f -- "$cache_file" || { error "无法清理公网 IP 缓存。"; return 1; }
     fi
-    # --purge removes files managed by the official installer. Remove this
-    # script's configuration, backup, subscription and temporary leftovers too.
+    # Incomplete installations may share the directory with unrelated files.
     if ! rm -rf -- \
         "$xray_config_path" "${xray_config_path}.bak" \
         "${xray_config_path}".tmp.* \
@@ -1578,30 +1583,31 @@ view_all_info() {
     printf '%b\n' "${cyan} Xray 配置及订阅信息${none}"
     draw_divider
 
-    local ip
-    if ! ip=$(get_public_ip); then
-        error "无法获取公网 IP 地址。"
-        return 1
-    fi
-    if [[ "$ip" == *:* ]]; then
-        local protocol inbound listen
-        for protocol in vless shadowsocks; do
-            inbound=$(get_managed_inbound "$protocol") || return 1
-            [[ -n "$inbound" ]] || continue
-            listen=$(jq -r '.listen // "::"' <<< "$inbound") || return 1
-            if [[ "$listen" != *:* ]]; then
-                error "公网地址为 IPv6，但 $protocol 监听不支持 IPv6，未生成订阅。"
-                return 1
-            fi
-        done
+    local ip inbound listen family required='' vless_inbound ss_inbound
+    vless_inbound=$(get_managed_inbound vless) || return 1
+    ss_inbound=$(get_managed_inbound shadowsocks) || return 1
+    for inbound in "$vless_inbound" "$ss_inbound"; do
+        [[ -n "$inbound" ]] || continue
+        listen=$(jq -r '.listen // "::"' <<< "$inbound") || return 1
+        case "$listen" in
+            ::|'') continue ;;
+            *:*) family=6 ;;
+            *) family=4 ;;
+        esac
+        if [[ -n "$required" && "$required" != "$family" ]]; then
+            error "两个入站没有共同的监听地址族，未生成订阅。"; return 1
+        fi
+        required=$family
+    done
+    if ! ip=$(get_public_ip "$required") ||
+       [[ ( "$required" == 4 && "$ip" == *:* ) || ( "$required" == 6 && "$ip" != *:* ) ]]; then
+        error "无法获取与入站监听匹配的公网 IP 地址，未生成订阅。"; return 1
     fi
     local host
     host=$(hostname) || return 1
     local links_array=()
     local subscription_file="/root/xray_subscription_info.txt"
 
-    local vless_inbound
-    vless_inbound=$(get_managed_inbound vless) || return 1
     if [[ -n "$vless_inbound" ]]; then
         local uuid port domain public_key pqv shortid flow method display_ip link_name_raw link_name_encoded vless_url
         uuid=$(jq -r '(.settings.clients // .settings.users)[0].id' <<<"$vless_inbound") || return 1
@@ -1647,8 +1653,6 @@ view_all_info() {
         fi
     fi
 
-    local ss_inbound
-    ss_inbound=$(get_managed_inbound shadowsocks) || return 1
     if [[ -n "$ss_inbound" ]]; then
         local port method password user_password ss_url
         port=$(jq -r '.port' <<<"$ss_inbound") || return 1
@@ -1741,9 +1745,7 @@ install_vless_transaction() {
         return 1
     fi
     begin_transaction || return 1
-    local core_options=()
-    [[ ! -f /etc/systemd/system/xray.service ]] || core_options+=(--no-update-service)
-    run_core_install "${core_options[@]}" || return 1
+    run_core_install || return 1
     info "正在生成 Reality 密钥对..."
     local private_key public_key vless_inbound
     if ! generate_reality_keys; then
@@ -1776,9 +1778,7 @@ install_ss_transaction() {
         return 1
     fi
     begin_transaction || return 1
-    local core_options=()
-    [[ ! -f /etc/systemd/system/xray.service ]] || core_options+=(--no-update-service)
-    run_core_install "${core_options[@]}" || return 1
+    run_core_install || return 1
     local ss_inbound existing_vless_inbound
     ss_inbound=$(build_ss_inbound "$port" "$password") || return 1
     # 合并保留已存在的 VLESS managed inbound，避免单协议安装擦除另一协议
@@ -1806,9 +1806,7 @@ install_dual_transaction() {
         return 1
     fi
     begin_transaction || return 1
-    local core_options=()
-    [[ ! -f /etc/systemd/system/xray.service ]] || core_options+=(--no-update-service)
-    run_core_install "${core_options[@]}" || return 1
+    run_core_install || return 1
     info "正在生成 Reality 密钥对..."
     local private_key public_key vless_inbound ss_inbound
     if ! generate_reality_keys; then

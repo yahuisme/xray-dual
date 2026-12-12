@@ -87,11 +87,35 @@ UUID=00112233-4455-4677-8899-aabbccddeeff
 PRIV=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 PUB=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
 '''
+            if 'WorkingDirectory' not in body:
+                setup += '\nservice_workdir() { printf "%s" "$CASE"; }\n'
             script = Path(root) / 'case.sh'
             script.write_text(lib + '\n' + setup + '\n' + body)
             result = subprocess.run(['bash', str(script)], capture_output=True, text=True,
                                     cwd=root, env={**os.environ, 'CASE': root, 'TMPDIR': root}, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for native log checks')
+    def test_native_check_uses_service_log_context(self):
+        self.run_shell(r'''
+# The core opens logs during -test. Keep the user's private TMPDIR ancestors private.
+chmod 711 .; mkdir work extra
+cp "$XRAY_TEST_BINARY" core-check; chmod 755 core-check; ln core-check work/core-check
+user=$(id -un); group=$(id -gn)
+if [[ $EUID == 0 ]]; then user=nobody; group=$(id -gn nobody); fi
+command chown "$user:$group" work
+printf '{"log":{"access":"access.log"}}' > work/config.json
+chmod 644 work/config.json
+printf 'invalid' > extra/broken.json
+export XRAY_LOCATION_CONFDIR="$PWD/extra"
+service_account() { printf '%s:%s' "$user" "$group"; }
+systemctl() { [[ "$*" == *WorkingDirectory* ]] && echo WorkingDirectory=/proc/self/cwd/work; }
+xray_binary_path=/proc/self/cwd/core-check
+test_xray_config /proc/self/cwd/config.json || exit 81
+[[ ! -e access.log && $(stat -c %u:%g:%a work/access.log) == "$(id -u "$user"):$(id -g "$user"):600" ]]
+printf 'invalid' > work/config.json
+if test_xray_config /proc/self/cwd/config.json; then exit 82; fi
+''')
 
     def test_reality_public_key_derived_not_stale(self):
         self.run_shell(r'''
@@ -210,6 +234,13 @@ for which in 0 1; do
  if view_all_info; then exit 81; fi
  [[ $(<"$CASE/subscription") == ORIGINAL ]]
 done
+render_config '{}' "[$v,$s]" | jq '.inbounds[1].listen="2001:db8::42"' > "$xray_config_path"
+get_public_ip() { echo 192.0.2.1; }
+if view_all_info; then exit 82; fi
+[[ $(<"$CASE/subscription") == ORIGINAL ]]
+get_public_ip() { [[ "$1" == 6 ]] && echo 2001:db8::1; }
+view_all_info >/dev/null || exit 83
+grep -Fq '@[2001:db8::1]:8388' "$CASE/subscription"
 ''')
 
     def test_partial_uninstall_skips_official(self):
@@ -218,6 +249,29 @@ printf template > "$CASE/systemd/xray@.service"
 execute_official_script() { return 81; }
 uninstall_xray <<< y
 [[ ! -e "$CASE/systemd/xray@.service" ]]
+''')
+
+    def test_managed_selection_and_replacement_agree(self):
+        self.run_shell(r'''
+STATE=inactive
+s=$(build_ss_inbound 8388 "$KEY")
+v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
+for protocol in vless shadowsocks; do
+ if [[ $protocol == vless ]]; then managed=$v; else managed=$s; fi
+ legacy=$(jq -c 'del(.tag) | .listen="0.0.0.0" | .port=9399' <<< "$managed")
+ for entries in "$legacy,$managed" "$managed,$legacy"; do
+  printf '{"inbounds":[%s]}' "$entries" > "$xray_config_path"
+  [[ $(get_managed_inbound "$protocol" | jq -r .tag) == xray-dual-* ]] || exit 81
+  if [[ $protocol == vless ]]; then modify_vless_config <<< $'444\n\n\n'
+  else modify_ss_config <<< $'8389\n\n'; fi
+  jq -e --argjson legacy "$legacy" '(.inbounds|length)==2 and any(.inbounds[]; .==$legacy) and any(.inbounds[]; .port==444 or .port==8389)' "$xray_config_path"
+ done
+ for duplicate in "$legacy" "$managed"; do
+  printf '{"inbounds":[%s,%s]}' "$duplicate" "$duplicate" > "$xray_config_path"
+  if get_managed_inbound "$protocol"; then exit 82; fi
+  if render_config "$(< "$xray_config_path")" "[$managed]"; then exit 83; fi
+ done
+done
 ''')
 
     def test_modify_ss_preserves_custom_inbound_fields(self):
@@ -453,7 +507,7 @@ systemctl() {
 }
 chown() { printf '%s\n' "$1" > "$CASE/ownership"; }
 setpriv() {
- [[ "$#" == 10 && "${*:1:9}" == '--reuid nobody --regid daemon --clear-groups --no-new-privs -- test -r' ]] || return 91
+ [[ "${*:1:7}" == '--reuid nobody --regid daemon --clear-groups --no-new-privs --' ]] || return 91
  [[ "${!#}" == "$xray_config_path".tmp.* && -s "${!#}" && $(stat -c %a "${!#}") == 640 ]] || return 92
  [[ $(< "$CASE/ownership") == root:daemon ]] || return 93
  touch "$CASE/access-checked"
@@ -849,6 +903,8 @@ curl() { printf '%s\n' "$*" >> "$CASE/network"; echo 192.0.2.2; }
 [[ $(< "$CASE/etc/.public-ip") == 192.0.2.2 ]]
 curl() { return 99; }; [[ $(get_public_ip) == 192.0.2.2 ]]
 printf '2001:db8::1' > "$CASE/etc/.public-ip"; [[ $(get_public_ip) == 2001:db8::1 ]]
+curl() { [[ "$1" == -4 ]] || { touch wrong-family; return 1; }; echo 192.0.2.5; }
+[[ $(get_public_ip 4) == 192.0.2.5 && ! -e wrong-family ]]
 touch -d '2 days ago' "$CASE/etc/.public-ip"
 curl() { if [[ "$*" == *api6.ipify.org* ]]; then echo 2001:db8::2; else echo invalid; fi; }
 [[ $(get_public_ip) == 2001:db8::2 ]]
@@ -1356,14 +1412,22 @@ systemctl() {
  if [[ "$1" == list-unit-files ]]; then echo xray.service
  else original_systemctl "$@"; fi
 }
-JSON_PATH="$CASE/etc"; JSONS_PATH=''; DAT_PATH="$CASE/share"; PURGE=1; PACKAGE_MANAGEMENT_REMOVE=mock
-execute_official_script() { printf 'official %s\n' "$*" >> "$CASE/calls"; ( remove_xray ); }
+JSON_PATH="$CASE/etc"; JSONS_PATH=''; DAT_PATH="$CASE/share"; PACKAGE_MANAGEMENT_REMOVE=mock
+execute_official_script() {
+ printf 'official %s\n' "$*" >> "$CASE/calls"
+ PURGE=0; [[ "$*" != *--purge* ]] || PURGE=1
+ ( remove_xray )
+}
+for suffix in timer service; do printf KEEP > "$CASE/systemd/logrotate@.$suffix"; done
+mkdir "$CASE/log"; touch "$CASE/log/access.log" "$CASE/etc/custom.json"
 printf '{}' > "$xray_config_path"
 printf template > "$CASE/systemd/xray@.service"
 mkdir "$CASE/systemd/xray.service.d" "$CASE/systemd/xray@.service.d"
 printf override > "$CASE/systemd/xray.service.d/custom.conf"
 uninstall_xray <<< y || exit 80
-grep -q '^official remove --purge$' "$CASE/calls"
+grep -q '^official remove$' "$CASE/calls"
+for suffix in timer service; do [[ $(< "$CASE/systemd/logrotate@.$suffix") == KEEP ]]; done
+[[ ! -e "$CASE/log" && ! -e "$CASE/etc" ]]
 [[ ! -e "$xray_binary_path" && ! -e "$xray_config_path" && ! -e "$CASE/systemd/xray.service" ]]
 # xray-dual has no self-delete contract; only this disposable function fixture
 # is executed, and its own script must remain available for repeated actions.
@@ -1403,6 +1467,8 @@ jq -e '.inbounds[0].port==8389' "$xray_config_path"
 add_vless_to_ss <<< $'443\n00112233-4455-4677-8899-aabbccddeeff\nwww.sega.com' || exit 83
 jq -e '.inbounds|length==2' "$xray_config_path"
 modify_config_menu <<< 0 || exit 84
+install_menu > "$CASE/guide"
+grep -Fq 'bash xray-dual.sh install --help' "$CASE/guide"
 ''')
 
     def test_validators_numeric_ip_and_version_boundaries(self):
@@ -1481,8 +1547,10 @@ for INSTALLED in 1.0.0 3.0.0; do
  cmp "$CASE/old-core" "$xray_binary_path" || exit 82
  [[ "$STATE" == active && -z "$transaction_backup" ]] || exit 83
 done
+if grep -q '^official install-geodata' "$CASE/calls"; then exit 87; fi
 INSTALLED=2.0.0
 update_xray > "$CASE/update" 2>&1 || exit 84
+grep -qx 'official install-geodata' "$CASE/calls"
 grep -Fqx 'official install --without-geodata --without-logfiles --no-update-service --version v2.0.0' "$CASE/calls" || exit 85
 [[ $("$xray_binary_path" version) == 'Xray 2.0.0' ]] || exit 86
 ''')
@@ -1661,6 +1729,8 @@ if [[ -e "$CASE/calls" ]] && grep -q '^official' "$CASE/calls"; then exit 83; fi
     def test_retained_file_logs_are_checked_before_core_changes(self):
         self.run_shell(r'''
 RUN=$CASE; CONFIG=$xray_config_path
+# This fixture tests preflight; the separate native test covers -test log creation.
+test_xray_config() { :; }
 fixture_core() {
     printf '#!/bin/sh\nif [ "$2" = -dump ]; then exec "%s" "$@"; fi\nprintf "Xray %s (fixture)\\n"\n' "$XRAY_TEST_BINARY" "$1" > "$xray_binary_path"
     chmod +x "$xray_binary_path"
