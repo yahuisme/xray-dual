@@ -294,6 +294,42 @@ is_valid_domain "$label.$label.$label.${label:0:61}" || exit 1
 if is_valid_domain "$label.$label.$label.$label"; then exit 81; fi
 ''')
 
+    def test_bad_arguments_stop_even_if_usage_output_fails(self):
+        dispatcher = re.search(r'^non_interactive_dispatcher\(\) \{\n.*?^\}', SOURCE.read_text(), re.M | re.S)
+        self.run_shell(relocate(dispatcher[0]) + r'''
+non_interactive_usage() { return 1; }
+pre_check() { touch prechecked; return 1; }
+for args in 'ss --ss-port 0' 'vless --uuid invalid' 'dual --uuid invalid'; do
+ if ( non_interactive_dispatcher install --type $args ); then exit 80; else [[ $? == 2 ]] || exit 82; fi
+ [[ ! -e prechecked ]] || exit 81
+done
+''')
+
+    def test_occupied_port_requires_running_owner_and_one_filtered_query(self):
+        self.run_shell(r'''
+s=$(build_ss_inbound 8388 "$KEY"); render_config '{}' "[$s]" > "$xray_config_path"
+ss() { echo "$*" >> probes; printf 'LISTEN 0 128 *:8388 *:*\n'; }
+STATE=inactive
+if is_port_available_for 8388 shadowsocks > conflict 2>&1; then exit 81; fi
+grep -q '已被占用' conflict || exit 82
+[[ $(<probes) == '-H -lntu sport = :8388' ]] || exit 83
+STATE=active
+is_port_available_for 8388 shadowsocks > ok 2>&1 || exit 84
+[[ ! -s ok ]] || exit 85
+if is_port_available_for 8388 vless; then exit 86; fi
+''')
+
+    def test_menu_status_rejects_failed_output_and_draws_once(self):
+        self.run_shell(r'''
+printf '#!/bin/sh\necho Xray 1.2.3\nexit 1\n' > "$xray_binary_path"
+systemctl() { printf 'ActiveState=inactive\n'; return 1; }
+check_xray_status
+[[ "$xray_status_info" == *状态未知* && "$xray_status_info" != *1.2.3* ]] || exit 80
+draw_menu_header() { echo header >> headers; }
+install_menu <<< 0 || exit 81
+[[ $(<headers) == header ]]
+''')
+
     def test_port_probe_failure(self):
         self.run_shell('ss() { return 2; }; if is_port_available 443; then exit 1; fi')
 
@@ -1592,9 +1628,10 @@ view_xray_log || exit 86
         self.run_shell(r'''
 printf '{}' > "$xray_config_path"
 cp "$xray_binary_path" "$CASE/original-core"
+printf '#!/bin/sh\necho Xray 2.0.0\n' > "$CASE/new-core"
 execute_official_script() {
  printf 'official %s\n' "$*" >> "$CASE/calls"
- if [[ "$1" == install ]]; then printf changed > "$xray_binary_path"; return 0; fi
+ if [[ "$1" == install ]]; then cat "$CASE/new-core" > "$xray_binary_path"; return; fi
  return 1
 }
 restore_file() { printf attempted >> "$CASE/restores"; return 1; }
@@ -1607,7 +1644,9 @@ main_menu <<< $'2\n4\n2\n1\n3\n5\n7\n6' || exit 80
 [[ "$recovery_pending" == true && -d "$transaction_backup" && -f "$CASE/log-viewed" ]]
 cmp "$CASE/original-core" "$transaction_backup/0"
 [[ $(grep -c '^official' "$CASE/calls") == 2 ]]
-[[ $(< "$xray_config_path") == '{}' && $(< "$xray_binary_path") == changed ]]
+grep -qx 'official install-geodata' "$CASE/calls"
+[[ $(< "$xray_config_path") == '{}' ]]
+cmp "$CASE/new-core" "$xray_binary_path"
 ''')
 
     def test_palette_respects_both_output_descriptors(self):

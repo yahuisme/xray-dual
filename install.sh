@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.13
+# 版本: v26.12.14
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.13"
+readonly SCRIPT_VERSION="v26.12.14"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -45,16 +45,6 @@ trap 'exit 143' TERM
 # --- 辅助函数 ---
 error() {
     printf '\n%b[✖] %s%b\n\n' "$red" "$1" "$none" >&2
-
-    # 根据错误内容提供简单建议
-    case "$1" in
-        *"网络"*|*"下载"*)
-            printf '%b\n' "$yellow提示: 检查网络连接或更换DNS$none" >&2 ;;
-        *"权限"*|*"root"*)
-            printf '%b\n' "$yellow提示: 请使用 sudo 运行脚本$none" >&2 ;;
-        *"端口"*)
-            printf '%b\n' "$yellow提示: 尝试使用其他端口号$none" >&2 ;;
-    esac
 }
 
 info() { printf '\n%b[!] %b%b\n' "$yellow" "$1" "$none"; }
@@ -128,22 +118,20 @@ get_public_ip() {
 
 # --- 预检查与环境设置 ---
 pre_check() {
-    [[ "$(id -u)" != 0 ]] && error "错误: 您必须以root用户身份运行此脚本" && exit 1
-    if [ ! -f /etc/debian_version ]; then error "错误: 此脚本仅支持 Debian/Ubuntu 及其衍生系统。" && exit 1; fi
-    if ! command -v jq &>/dev/null || ! command -v curl &>/dev/null ||
-       ! command -v ss &>/dev/null || ! command -v openssl &>/dev/null ||
-       ! command -v sha256sum &>/dev/null || ! command -v pgrep &>/dev/null || ! command -v setpriv >/dev/null 2>&1; then
-        info "检测到缺失依赖，正在尝试自动安装..."
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y jq curl iproute2 openssl coreutils procps util-linux >/dev/null 2>&1 || true
-        if ! command -v jq &>/dev/null || ! command -v curl &>/dev/null ||
-           ! command -v ss &>/dev/null || ! command -v openssl &>/dev/null ||
-           ! command -v sha256sum &>/dev/null || ! command -v pgrep &>/dev/null || ! command -v setpriv >/dev/null 2>&1; then
-            error "依赖自动安装失败。请手动安装 jq curl iproute2 openssl coreutils procps util-linux 后重试。"
-            exit 1
+    [[ $(id -u) == 0 ]] || { error "必须以 root 用户运行此脚本。"; return 1; }
+    [[ -f /etc/debian_version ]] || { error "仅支持 Debian/Ubuntu 及其衍生系统。"; return 1; }
+    local tool attempted=false
+    for tool in jq curl ss openssl sha256sum pgrep setpriv; do
+        command -v "$tool" >/dev/null 2>&1 && continue
+        if [[ $attempted == false ]]; then
+            info "检测到缺失依赖，正在尝试自动安装..."
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 update >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y jq curl iproute2 openssl coreutils procps util-linux >/dev/null 2>&1 || true
+            attempted=true
         fi
-        success "依赖安装成功。"
-    fi
+        command -v "$tool" >/dev/null 2>&1 || { error "依赖自动安装失败，请检查 $tool。"; return 1; }
+    done
+    if [[ $attempted == true ]]; then success "依赖安装成功。"; fi
 }
 
 check_xray_status() {
@@ -155,16 +143,14 @@ check_xray_status() {
         xray_status_info=" Xray 状态: ${red}未安装${none}"
         return
     fi
-    local version_output xray_version
-    version_output=$("$xray_binary_path" version 2>/dev/null || true)
-    xray_version=$(awk 'NR == 1 {print $2; exit}' <<< "$version_output")
-    [[ -n "$xray_version" ]] || xray_version="未知"
-    local service_status
-    if systemctl is-active --quiet xray 2>/dev/null; then
-        service_status="${green}运行中${none}"
-    else
-        service_status="${yellow}未运行${none}"
-    fi
+    local xray_version service_status state
+    xray_version=$(installed_core_version) || xray_version=未知
+    state=$(systemctl show xray -p ActiveState 2>/dev/null) || state=''
+    case "$state" in
+        ActiveState=active|ActiveState=reloading) service_status="${green}运行中${none}" ;;
+        ActiveState=inactive|ActiveState=failed) service_status="${yellow}未运行${none}" ;;
+        *) service_status="${yellow}状态未知${none}" ;;
+    esac
     xray_status_info=" Xray 状态: ${green}已安装${none} | ${service_status} | 版本: ${cyan}${xray_version}${none}"
 }
 
@@ -560,18 +546,13 @@ is_valid_port() {
 }
 
 is_port_available() {
-    local port="$1" tcp udp
+    local port="$1" listeners
     is_valid_port "$port" || return 1
-    if ! command -v ss >/dev/null 2>&1 ||
-       ! tcp=$(ss -tlpn 2>/dev/null) || ! udp=$(ss -ulpn 2>/dev/null); then
+    if ! listeners=$(ss -H -lntu "sport = :$port" 2>/dev/null); then
         error "无法检测端口占用，已停止操作；请检查 iproute2/ss。"
         return 2
     fi
-    if grep -q ":$port " <<< "$tcp" || grep -q ":$port " <<< "$udp"; then
-        warning "端口 $port 已被占用，建议选择其他端口"
-        return 1
-    fi
-    return 0
+    [[ -z $listeners ]]
 }
 
 validate_config_ports() {
@@ -605,19 +586,21 @@ check_config_port_for() {
     validate_config_ports "$candidate"
 }
 
-# 端口可用，或与当前托管 inbound 端口相同（覆盖重装场景）
+# 仅运行中的托管入站可以复用已占用的旧端口（含双协议互换）。
 is_port_available_for() {
-    local port="$1" protocol="$2" also_replaced="${3:-}" current other='' current_port other_port='' status=0
-    is_valid_port "$port" || return 1
-    current=$(get_managed_inbound "$protocol") || return 1
-    if [[ -n "$also_replaced" ]]; then other=$(get_managed_inbound "$also_replaced") || return 1; fi
+    local port="$1" protocol="$2" also_replaced="${3:-}" current other='' current_port other_port=''
+    is_valid_port "$port" || { error "端口须为 1–65535 的十进制整数，不能有前导零。"; return 1; }
+    current=$(get_managed_inbound "$protocol") || return 2
+    if [[ -n "$also_replaced" ]]; then other=$(get_managed_inbound "$also_replaced") || return 2; fi
     check_config_port_for "$port" "$protocol" "$current" "$other" || return 1
-    current_port=$(jq -r '.port // empty' <<< "$current") || return 1
-    if [[ -n "$other" ]]; then other_port=$(jq -r '.port // empty' <<< "$other") || return 1; fi
-    is_port_available "$port" || status=$?
-    [[ "$status" != 2 ]] || return 2
-    [[ "$port" == "$current_port" || "$port" == "$other_port" ]] && return 0
-    return "$status"
+    if is_port_available "$port"; then return 0; else [[ $? == 1 ]] || return 2; fi
+    current_port=$(jq -r '.port // empty' <<< "$current") || return 2
+    if [[ -n "$other" ]]; then other_port=$(jq -r '.port // empty' <<< "$other") || return 2; fi
+    if [[ $port == "$current_port" || $port == "$other_port" ]] && systemctl is-active --quiet xray; then
+        return 0
+    fi
+    warning "端口 $port 已被占用，请选择其他端口。"
+    return 1
 }
 
 is_valid_domain() {
@@ -1104,7 +1087,6 @@ install_menu() {
 }
 
 clean_install_menu() {
-    draw_menu_header
     printf '%b\n' "${cyan} 请选择要安装的协议类型${none}"
     info "Reality 提供 TLS 伪装，SS-2022 使用预共享密钥；客户端须支持所选协议，双协议用独立端口分别连接。"
     draw_divider
@@ -1326,7 +1308,7 @@ uninstall_xray() {
 }
 
 modify_config_menu() {
-    if [[ ! -f "$xray_config_path" ]]; then error "错误: Xray 未安装。" && return; fi
+    if [[ ! -f "$xray_config_path" ]]; then error "Xray 未安装。"; return 1; fi
 
     local vless_exists="" ss_exists=""
     vless_exists=$(get_managed_inbound vless) || return 1
@@ -1469,7 +1451,7 @@ modify_ss_config() {
 }
 
 restart_xray() {
-    if [[ ! -f "$xray_binary_path" ]]; then error "错误: Xray 未安装。" && return 1; fi
+    if [[ ! -f "$xray_binary_path" ]]; then error "Xray 未安装。"; return 1; fi
 
     info "正在重启 Xray 服务..."
     if ! systemctl restart xray; then
@@ -1547,7 +1529,7 @@ rollback_config_and_restart() {
 }
 
 view_xray_log() {
-    if [[ ! -f "$xray_binary_path" ]]; then error "错误: Xray 未安装。" && return; fi
+    if [[ ! -f "$xray_binary_path" ]]; then error "Xray 未安装。"; return 1; fi
     info "正在显示 Xray 实时日志... 按 Ctrl+C 退出。"
     journalctl -u xray -f --no-pager
 }
@@ -1872,7 +1854,7 @@ non_interactive_usage() {
     cat << EOF
 
 非交互式安装用法:
-  ./$(basename "$0") install --type <vless|ss|dual> [选项...]
+  bash "$0" install --type <vless|ss|dual> [选项...]
 
   通用选项:
     --type <type>      安装类型 (必须: vless=VLESS-Reality, ss=Shadowsocks-2022, dual=双协议)
@@ -1894,10 +1876,10 @@ non_interactive_usage() {
 
   示例:
     # 安装 VLESS (使用默认值)
-    ./$(basename "$0") install --type vless
+    bash "$0" install --type vless
 
-    # 安装双协议并指定 VLESS 端口和 UUID
-    ./$(basename "$0") install --type dual --vless-port 2053 --uuid 'your-uuid-here'
+    # 安装双协议，指定 VLESS 端口，UUID 和 SS 密钥自动生成
+    bash "$0" install --type dual --vless-port 2053
 EOF
 }
 
@@ -1949,49 +1931,37 @@ non_interactive_dispatcher() {
         return 2
     fi
 
+    if [[ $type != ss ]]; then
+        vless_port=${vless_port:-443}
+        uuid=${uuid:-$(< /proc/sys/kernel/random/uuid)}
+        sni=${sni:-www.sega.com}
+        is_valid_port "$vless_port" || { error "VLESS 端口无效。"; return 2; }
+        is_valid_uuid "$uuid" || { error "UUID 格式无效。"; return 2; }
+        is_valid_domain "$sni" || { error "SNI 域名格式无效。"; return 2; }
+    fi
+    if [[ $type == dual && -z $ss_port ]]; then
+        if [[ $vless_port == 65535 ]]; then
+            error "VLESS 使用 65535 端口时必须显式指定 --ss-port。"
+            return 2
+        fi
+        ss_port=$(default_ss_port_for "$vless_port") || return 1
+    fi
+    if [[ $type != vless ]]; then
+        ss_port=${ss_port:-8388}
+        is_valid_port "$ss_port" || { error "Shadowsocks 端口无效。"; return 2; }
+        if [[ -n $ss_pass ]] && ! validate_ss2022_password "$ss_pass"; then
+            error "SS 密钥须为 16 字节的标准 Base64（24 字符，以 == 结尾）。"
+            return 2
+        fi
+    fi
+    if [[ $type == dual ]]; then validate_distinct_ports "$vless_port" "$ss_port" || return 2; fi
+
+    pre_check || return 1
+    if [[ $type != vless && -z $ss_pass ]]; then ss_pass=$(generate_ss_key) || return 1; fi
     case "$type" in
-        vless)
-            [[ -z "$vless_port" ]] && vless_port=443
-            [[ -z "$uuid" ]] && uuid=$(< /proc/sys/kernel/random/uuid)
-            [[ -z "$sni" ]] && sni="www.sega.com"
-            if ! is_valid_port "$vless_port" || ! is_valid_uuid "$uuid" || ! is_valid_domain "$sni"; then
-                error "VLESS 参数无效。请检查端口、UUID 或 SNI 域名。" && non_interactive_usage && exit 1
-            fi
-            pre_check || return 1
-            info "开始非交互式安装 VLESS..."
-            run_install_vless "$vless_port" "$uuid" "$sni"
-            ;;
-        ss)
-            [[ -z "$ss_port" ]] && ss_port=8388
-            if ! is_valid_port "$ss_port" || { [[ -n "$ss_pass" ]] && ! validate_ss2022_password "$ss_pass"; }; then
-                error "Shadowsocks 参数无效。请检查端口或 SS 密钥。" && non_interactive_usage && exit 1
-            fi
-            pre_check || return 1
-            if [[ -z "$ss_pass" ]]; then ss_pass=$(generate_ss_key) || return 1; fi
-            info "开始非交互式安装 Shadowsocks..."
-            run_install_ss "$ss_port" "$ss_pass"
-            ;;
-        dual)
-            [[ -z "$vless_port" ]] && vless_port=443
-            [[ -z "$uuid" ]] && uuid=$(< /proc/sys/kernel/random/uuid)
-            [[ -z "$sni" ]] && sni="www.sega.com"
-            is_valid_port "$vless_port" || { error "VLESS 端口无效。"; return 1; }
-            if [[ -z "$ss_port" ]]; then
-                if [[ "$vless_port" == 65535 ]]; then
-                    error "VLESS 使用 65535 端口时必须显式指定 --ss-port。"
-                    non_interactive_usage
-                    exit 1
-                fi
-                ss_port=$(default_ss_port_for "$vless_port")
-            fi
-            if ! is_valid_port "$vless_port" || ! is_valid_uuid "$uuid" || ! is_valid_domain "$sni" || ! is_valid_port "$ss_port" || { [[ -n "$ss_pass" ]] && ! validate_ss2022_password "$ss_pass"; } || ! validate_distinct_ports "$vless_port" "$ss_port"; then
-                error "双协议参数无效。请检查端口、UUID、SNI 域名或 SS 密钥。" && non_interactive_usage && exit 1
-            fi
-            pre_check || return 1
-            if [[ -z "$ss_pass" ]]; then ss_pass=$(generate_ss_key) || return 1; fi
-            info "开始非交互式安装双协议..."
-            run_install_dual "$vless_port" "$uuid" "$sni" "$ss_port" "$ss_pass"
-            ;;
+        vless) run_install_vless "$vless_port" "$uuid" "$sni" ;;
+        ss) run_install_ss "$ss_port" "$ss_pass" ;;
+        dual) run_install_dual "$vless_port" "$uuid" "$sni" "$ss_port" "$ss_pass" ;;
     esac
 }
 
