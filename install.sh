@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.14
+# 版本: v26.12.17
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.14"
+readonly SCRIPT_VERSION="v26.12.17"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -560,7 +560,8 @@ validate_config_ports() {
     # expand user port ranges without allocating a potentially huge array.
     if ! jq -e '
         def owns: .tag == "xray-dual-vless" or .tag == "xray-dual-ss";
-        def covers($p): if .port == null then false else (.port | tostring | split(",") | any(.[];
+        def covers($p): if .port == null then false else (.port | tostring | split(",") |
+          any(.[] | sub("^[[:space:]]+"; "") | sub("[[:space:]]+$"; "") | select(length > 0);
             split("-") | if length == 1 then (.[0] | tonumber) == $p
             elif length == 2 then (.[0] | tonumber) <= $p and (.[1] | tonumber) >= $p
             else error("invalid port range") end)) end;

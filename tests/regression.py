@@ -507,6 +507,18 @@ if run_install_ss 8388 "$KEY"; then exit 1; fi
 ! grep -q official "$CASE/calls" 2>/dev/null || exit 97
 ''')
 
+    @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for native port parsing')
+    def test_native_sparse_port_list_does_not_block_install(self):
+        self.run_shell(r'''cat > "$xray_config_path" <<'EOF'
+{"inbounds":[{"tag":"custom","port":" , 9000-9001, , 9100, ","protocol":"socks"}],"outbounds":[{"protocol":"freedom"}]}
+EOF
+"$XRAY_TEST_BINARY" run -test -config "$xray_config_path" >/dev/null || exit 80
+if run_install_ss 9001 "$KEY"; then exit 81; fi
+if grep -q '^official' "$CASE/calls" 2>/dev/null; then exit 82; fi
+run_install_ss 8388 "$KEY" || exit 83
+jq -e 'any(.inbounds[]; .tag=="custom" and .port==" , 9000-9001, , 9100, ") and any(.inbounds[]; .tag=="xray-dual-ss" and .port==8388)' "$xray_config_path"
+''')
+
     def test_successful_merge_preserves_other_and_permissions_rollback(self):
         self.run_shell('''v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
 render_config '{"dns":{"servers":["1.1.1.1"]},"inbounds":[{"tag":"custom","port":9000,"protocol":"socks"}]}' "[$v]" > "$xray_config_path"
