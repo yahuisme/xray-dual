@@ -258,7 +258,8 @@ managed_jq() {
             map(select(.value | .tag == null and .protocol == $protocol and .listen == "0.0.0.0" and
                 (if $protocol == "shadowsocks" then .settings.method == "2022-blake3-aes-128-gcm"
                  else (.settings.clients // .settings.users)[0].flow == "xtls-rprx-vision" and
-                      .streamSettings.security == "reality" and .streamSettings.realitySettings.shortIds[0] == "20220701" end)))
+                      (.streamSettings.security // "" | ascii_downcase) == "reality" and
+                      .streamSettings.realitySettings.shortIds[0] == "20220701" end)))
           end
         | if length > 1 or (length == 1 and .[0].value.protocol != $protocol)
           then error($protocol + " 托管入站不唯一或标签冲突，请检查 tag") else .[0].key end;
@@ -1603,7 +1604,7 @@ view_all_info() {
         if ! is_valid_port "$port" || ! is_valid_uuid "$uuid" || ! is_valid_domain "$domain" ||
            [[ ! "$shortid" =~ ^([0-9a-fA-F]{2}){0,8}$ || ( "$flow" != "" && "$flow" != xtls-rprx-vision ) ||
               ( "$method" != raw && "$method" != tcp ) ]] ||
-           ! jq -e '.settings.decryption == "none" and .streamSettings.security == "reality" and
+           ! jq -e '.settings.decryption == "none" and (.streamSettings.security // "" | ascii_downcase) == "reality" and
                (.streamSettings.realitySettings.shortIds | type == "array" and length > 0)' >/dev/null <<< "$vless_inbound"; then
             error "VLESS 配置不完整或不支持导出，未生成订阅。"
             return 1

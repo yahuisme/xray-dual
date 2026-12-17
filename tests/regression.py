@@ -221,6 +221,27 @@ jq -e 'any(.inbounds[]; .protocol=="vless" and .port==444 and .settings.users[0]
 ! grep -q '^systemctl restart' "$CASE/calls" || exit 97
 ''')
 
+    @unittest.skipUnless(os.environ.get('XRAY_TEST_BINARY'), 'set XRAY_TEST_BINARY for REALITY aliases')
+    def test_native_mixed_case_reality_is_managed_and_exportable(self):
+        match = re.search(r'^view_all_info\(\) \{\n.*?^\}', SOURCE.read_text(), re.M | re.S)
+        assert match
+        self.run_shell(relocate(match[0]) + r'''
+keys=$("$XRAY_TEST_BINARY" x25519) || exit 80
+PRIV=$(awk '/^PrivateKey:/ {print $2; exit}' <<< "$keys")
+PUB=$(awk '/^Password( \(PublicKey\))?:/ {print $NF; exit}' <<< "$keys")
+printf '#!/bin/bash\nexec "%s" "$@"\n' "$XRAY_TEST_BINARY" > "$xray_binary_path"
+v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB" | jq '
+  del(.tag) | .listen="0.0.0.0" | .streamSettings.method="TCP" | .streamSettings.security="ReALiTY"')
+for tag in xray-dual-vless legacy; do
+  jq -n --argjson v "$v" --arg tag "$tag" '{inbounds:[($v | if $tag == "legacy" then . else .tag=$tag end)],outbounds:[{protocol:"freedom"}]}' > "$xray_config_path"
+  "$XRAY_TEST_BINARY" run -test -config "$xray_config_path" >/dev/null || exit 81
+  [[ -n "$(get_managed_inbound vless)" ]] || exit 82
+  rm -f "$CASE/subscription"
+  view_all_info >/dev/null || exit 83
+  grep -Fq "type=tcp&security=reality&sni=www.sega.com&fp=chrome&pbk=$PUB" "$CASE/subscription" || exit 84
+done
+''')
+
     def test_ipv6_export_rejects_old_listeners(self):
         match=re.search(r'^view_all_info\(\) \{\n.*?^\}',SOURCE.read_text(),re.M|re.S)
         assert match
