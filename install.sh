@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.17
+# 版本: v26.12.18
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.17"
+readonly SCRIPT_VERSION="v26.12.18"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -257,7 +257,8 @@ managed_jq() {
         | if ($tagged | length) > 0 then $tagged else
             map(select(.value | .tag == null and .protocol == $protocol and .listen == "0.0.0.0" and
                 (if $protocol == "shadowsocks" then .settings.method == "2022-blake3-aes-128-gcm"
-                 else (.settings.clients // .settings.users)[0].flow == "xtls-rprx-vision" and
+                 else ((.settings.clients // .settings.users)[0].flow // "") as $flow |
+                  (if $flow == "" then .settings.flow else $flow end) == "xtls-rprx-vision" and
                       (.streamSettings.security // "" | ascii_downcase) == "reality" and
                       .streamSettings.realitySettings.shortIds[0] == "20220701" end)))
           end
@@ -1212,7 +1213,7 @@ update_xray() {
         error "Xray 核心或主服务单元缺失，拒绝更新。"; return 1;
     }
     info "正在检查最新版本..."
-    local current_version latest_version ordered_versions config
+    local current_version latest_version config
     config=$(load_config "$xray_config_path") || return 1
     validate_config_ports "$config" || return 1
     current_version=$(installed_core_version) || {
@@ -1226,10 +1227,9 @@ update_xray() {
     [[ -n "$current_version" && -n "$latest_version" ]] || { error "获取版本号失败。"; return 1; }
     info "当前版本: ${cyan}${current_version}${none}，最新版本: ${cyan}${latest_version}${none}"
     if [[ "$current_version" == "$latest_version" ]]; then success "您的 Xray 已是最新版本。"; return 0; fi
-    # Match the pinned installer's ordering before using its explicit version path.
-    ordered_versions=$(LC_ALL=C sort -V <<< "$current_version"$'\n'"$latest_version") || return 1
-    if [[ "${ordered_versions%%$'\n'*}" != "$current_version" ]]; then
-        info "当前核心版本高于最新稳定版，不降级。"
+    # Sort prereleases before the matching stable version; quote ~ to prevent home expansion.
+    if ! LC_ALL=C sort -CV <<< "${current_version/-/\~}"$'\n'"${latest_version/-/\~}"; then
+        info "未能确认最新稳定版高于当前版本，不降级。"
         return 0
     fi
     begin_transaction || return 1

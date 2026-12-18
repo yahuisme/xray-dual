@@ -232,7 +232,11 @@ PUB=$(awk '/^Password( \(PublicKey\))?:/ {print $NF; exit}' <<< "$keys")
 printf '#!/bin/bash\nexec "%s" "$@"\n' "$XRAY_TEST_BINARY" > "$xray_binary_path"
 v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB" | jq '
   del(.tag) | .listen="0.0.0.0" | .streamSettings.method="TCP" | .streamSettings.security="ReALiTY"')
-for tag in xray-dual-vless legacy; do
+for tag in xray-dual-vless legacy inherited; do
+  if [[ $tag == inherited ]]; then
+    v=$(jq '.settings.flow=.settings.users[0].flow | .settings.users[0].flow=""' <<< "$v")
+    tag=legacy
+  fi
   jq -n --argjson v "$v" --arg tag "$tag" '{inbounds:[($v | if $tag == "legacy" then . else .tag=$tag end)],outbounds:[{protocol:"freedom"}]}' > "$xray_config_path"
   "$XRAY_TEST_BINARY" run -test -config "$xray_config_path" >/dev/null || exit 81
   [[ -n "$(get_managed_inbound vless)" ]] || exit 82
@@ -1600,6 +1604,15 @@ fi
 if update_xray; then exit 81; fi
 if grep -q '^official' "$CASE/calls" 2>/dev/null; then exit 82; fi
 [[ -z "$transaction_backup" ]]
+''')
+
+    def test_update_prerelease_to_stable(self):
+        self.run_shell(r'''
+printf '{}' > "$xray_config_path"
+installed_core_version() { printf '2.0.0-rc.1'; }
+begin_transaction() { touch "$CASE/started"; return 1; }
+update_xray || :
+[[ -f "$CASE/started" ]] || exit 88
 ''')
 
     def test_update_binds_selected_version_and_rolls_back_mismatch(self):
