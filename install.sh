@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.18
+# 版本: v26.12.22
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.18"
+readonly SCRIPT_VERSION="v26.12.22"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -276,6 +276,17 @@ get_managed_inbound() {
         if $i == null then empty else .[$i] end' -c --arg protocol "$protocol" <<< "$config"
 }
 
+# 从同一份配置读取两个受管入站，保留空位。
+read_managed_pair() {
+    local config rows
+    config=$(load_config "$xray_config_path") || return 1
+    rows=$(managed_jq '(.inbounds // []) | ("vless", "shadowsocks") as $p |
+        managed_index($p) as $i | if $i == null then "" else .[$i] end' -cr <<< "$config") || return 1
+    printf -v "$1" '%s' "${rows%%$'\n'*}"
+    if [[ $rows != *$'\n'* ]]; then rows=''; fi
+    printf -v "$2" '%s' "${rows#*$'\n'}"
+}
+
 normalize_version() {
     local version="$1"
     version="${version#v}"
@@ -307,11 +318,21 @@ render_config() {
     | . as [$existing, $inbounds] | $existing
     | if type != "object" then error("configuration must be an object") else . end
     | if ((.inbounds // []) | type) != "array" then error("inbounds must be an array") else . end
-    | .inbounds |= ((. // []) |
-        [managed_index("vless"), managed_index("shadowsocks")] as $owned |
-        [to_entries[] | select(.key as $i | $owned | index($i) == null) | .value] + ($inbounds | map(modern_vless)))
-    | .log = (.log // {"loglevel": "warning"})
-    | .outbounds = (if .outbounds == null
+    | if $mode == "modify" then
+        # 原位更新并迁移受管 VLESS，不移动其他入站或补写默认项。
+        $inbounds[0] as $new |
+        (.inbounds | managed_index("vless")) as $v |
+        (if $new.protocol == "vless" then $v else (.inbounds | managed_index($new.protocol)) end) as $i |
+        if $i == null then error("managed inbound missing") else .inbounds[$i] = $new end |
+        if $v == null then . else .inbounds[$v] |= modern_vless end
+      else
+        .inbounds |= ((. // []) |
+            [managed_index("vless"), managed_index("shadowsocks")] as $owned |
+            [to_entries[] | select(.key as $i | $owned | index($i) == null) | .value] + ($inbounds | map(modern_vless)))
+        | .log = (.log // {"loglevel": "warning"})
+      end
+    | if $mode == "modify" and .outbounds == null then . else
+      .outbounds = (if .outbounds == null
         then [{"protocol": "freedom", "settings": {}, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4v6"}}}]
         else .outbounds | map(
             if .protocol == "freedom" then
@@ -323,7 +344,8 @@ render_config() {
                 else . end |
                 del(.targetStrategy, .settings.targetStrategy, .settings.domainStrategy)
             else . end)
-        end)' -s <<< "$existing_config"$'\n'"$inbounds_json"
+        end) end
+    | if $mode == "modify" and . == $existing then null else . end' -s --arg mode "${3:-install}" <<< "$existing_config"$'\n'"$inbounds_json"
 }
 
 write_config() {
@@ -359,11 +381,12 @@ write_config() {
     fi
 
     # 只替换本脚本管理的 inbound，保留用户其它协议和顶层配置。
-    if ! config_content=$(render_config "$existing_config" "$inbounds_json"); then
+    if ! config_content=$(render_config "$existing_config" "$inbounds_json" "${2:-install}"); then
         error "现有配置不是有效 JSON 或 inbounds 结构无效，未替换。"
         return 1
     fi
 
+    if [[ $config_content == null ]]; then info "配置未变化，无需重启。"; return 0; fi
     validate_config_ports "$config_content" || return 1
 
     if [[ ! -d "$config_dir" ]]; then install -d -m 0755 "$config_dir" || return 1; fi
@@ -449,7 +472,7 @@ normalize_official_script() {
 normalize_official_writes() {
     # The pinned upstream script does not enable errexit. Guard required writes
     # explicitly so a failed install(1) cannot be reported as successful.
-    local script="$1" content needle rest
+    local script="$1" content anchors
     # Literal upstream source snippets are deliberately not expanded here.
     # shellcheck disable=SC2016
     local -a writes=(
@@ -471,15 +494,22 @@ normalize_official_writes() {
         '  systemctl daemon-reload'
         '    systemctl enable xray'
     )
-    content=$(< "$script")
-    content+=$'\n'
-    for needle in "${writes[@]}"; do
-        needle=$'\n'"$needle"$'\n'
-        [[ "$content" == *"$needle"* ]] || return 1
-        rest=${content#*"${needle%$'\n'}"}
-        [[ "$rest" != *"$needle"* ]] || return 1
-        content=${content/"$needle"/"${needle%$'\n'} || exit 1"$'\n'}
-    done
+    # 以字面量匹配单行或跨两行的写入点；全部恰好出现一次才发布。
+    printf -v anchors '%s\034' "${writes[@]}"
+    content=$(ANCHORS="$anchors" awk '
+        BEGIN {
+            n = split(ENVIRON["ANCHORS"], keys, "\034")
+            for (i = 1; i < n; i++) required[keys[i]] = 1
+        }
+        {
+            pair = previous "\n" $0
+            previous = $0
+            if ($0 in required) { seen[$0]++; $0 = $0 " || exit 1" }
+            else if (pair in required) { seen[pair]++; $0 = $0 " || exit 1" }
+            print
+        }
+        END { for (k in required) if (seen[k] != 1) exit 1 }
+    ' "$script") || return 1
     printf '%s\n' "$content" > "$script"
 }
 
@@ -487,22 +517,30 @@ execute_official_script() {
     local script_file
     script_file=$(mktemp) || return 1
 
-    if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-        --connect-timeout 10 --max-time 120 "$xray_install_script_url" > "$script_file"; then
-        error "下载 Xray 官方安装脚本失败或内容异常！请检查网络连接。"
-        rm -f "$script_file"
-        return 1
-    fi
-    if ! printf '%s  %s\n' "$xray_install_script_sha256" "$script_file" | sha256sum -c --status; then
-        error "下载的 Xray 安装脚本校验失败，已拒绝执行。"
-        rm -f "$script_file"
-        return 1
-    fi
+    # 只复用当前安装事务已校验、已处理的内存副本，不信任磁盘缓存。
+    if [[ $1 == install-geodata && -n ${official_payload:-} ]]; then
+        printf '%s\n' "$official_payload" > "$script_file" || { rm -f "$script_file"; return 1; }
+    else
+        if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --connect-timeout 10 --max-time 120 "$xray_install_script_url" > "$script_file"; then
+            error "下载 Xray 官方安装脚本失败或内容异常！请检查网络连接。"
+            rm -f "$script_file"
+            return 1
+        fi
+        if ! printf '%s  %s\n' "$xray_install_script_sha256" "$script_file" | sha256sum -c --status; then
+            error "下载的 Xray 安装脚本校验失败，已拒绝执行。"
+            rm -f "$script_file"
+            return 1
+        fi
 
-    if ! normalize_official_script "$script_file" || ! normalize_official_writes "$script_file"; then
-        error "官方脚本固定补丁未匹配，拒绝执行。"
-        rm -f "$script_file"
-        return 1
+        if ! normalize_official_script "$script_file" || ! normalize_official_writes "$script_file"; then
+            error "官方脚本固定补丁未匹配，拒绝执行。"
+            rm -f "$script_file"
+            return 1
+        fi
+        if [[ $1 == install && -v official_payload ]]; then
+            official_payload=$(<"$script_file") || { rm -f "$script_file"; return 1; }
+        fi
     fi
     local result=0
     JSON_PATH="${xray_config_path%/*}" JSONS_PATH='' DAT_PATH=/usr/local/share/xray \
@@ -512,7 +550,7 @@ execute_official_script() {
 }
 
 run_core_install() {
-    local expected="${1:-}" installed_version
+    local expected="${1:-}" installed_version official_payload=''
     local options=()
     [[ ! -f /etc/systemd/system/xray.service ]] || options+=(--no-update-service)
     [[ -z "$expected" ]] || options+=(--version "v$expected")
@@ -1053,8 +1091,7 @@ install_menu() {
     validate_install_paths || return 1
     local vless_exists="" ss_exists=""
     if [[ -f "$xray_config_path" ]]; then
-        vless_exists=$(get_managed_inbound vless) || return 1
-        ss_exists=$(get_managed_inbound shadowsocks) || return 1
+        read_managed_pair vless_exists ss_exists || return 1
     fi
 
     draw_menu_header
@@ -1313,8 +1350,7 @@ modify_config_menu() {
     if [[ ! -f "$xray_config_path" ]]; then error "Xray 未安装。"; return 1; fi
 
     local vless_exists="" ss_exists=""
-    vless_exists=$(get_managed_inbound vless) || return 1
-    ss_exists=$(get_managed_inbound shadowsocks) || return 1
+    read_managed_pair vless_exists ss_exists || return 1
 
     if [[ -n "$vless_exists" && -n "$ss_exists" ]]; then
         draw_menu_header
@@ -1366,11 +1402,12 @@ modify_config_menu() {
 
 modify_vless_config() {
     info "开始修改 VLESS-Reality 配置..."
-    local vless_inbound current_port current_uuid current_domain port uuid domain new_vless_inbound ss_inbound new_inbounds
+    local vless_inbound current_port current_uuid current_domain port uuid domain new_vless_inbound ss_inbound
     vless_inbound=$(get_managed_inbound vless) || return 1
-    current_port=$(jq -r '.port' <<<"$vless_inbound") || return 1
-    current_uuid=$(jq -r '(.settings.clients // .settings.users)[0].id' <<<"$vless_inbound") || return 1
-    current_domain=$(jq -r '.streamSettings.realitySettings.serverNames[0]' <<<"$vless_inbound") || return 1
+    local fields
+    fields=$(jq -r '[.port, (.settings.clients // .settings.users)[0].id,
+        .streamSettings.realitySettings.serverNames[0]] | @tsv' <<< "$vless_inbound") || return 1
+    IFS=$'\t' read -r current_port current_uuid current_domain <<< "$fields"
     get_reality_public_key "$vless_inbound" >/dev/null || return 1
 
     while true; do
@@ -1406,10 +1443,8 @@ modify_vless_config() {
             | .streamSettings.realitySettings.target = ($domain + ":443")
             | del(.streamSettings.realitySettings.dest)
           else . end' <<< "$vless_inbound") || return 1
-    new_inbounds="[$new_vless_inbound]"
-    [[ -n "$ss_inbound" ]] && new_inbounds="[$new_vless_inbound, $ss_inbound]"
-
-    write_config "$new_inbounds" || return 1
+    write_config "[$new_vless_inbound]" modify || return 1
+    [[ $config_written == true ]] || return 0
     apply_config_and_restart || return 1
 
     success "配置修改成功！"
@@ -1418,10 +1453,11 @@ modify_vless_config() {
 
 modify_ss_config() {
     info "开始修改 Shadowsocks-2022 配置..."
-    local ss_inbound current_port current_password port password new_ss_inbound vless_inbound new_inbounds
+    local ss_inbound current_port current_password port password new_ss_inbound vless_inbound
     ss_inbound=$(get_managed_inbound shadowsocks) || return 1
-    current_port=$(jq -r '.port' <<<"$ss_inbound") || return 1
-    current_password=$(jq -r '.settings.password' <<<"$ss_inbound") || return 1
+    local fields
+    fields=$(jq -r '[.port, .settings.password] | @tsv' <<< "$ss_inbound") || return 1
+    IFS=$'\t' read -r current_port current_password <<< "$fields"
 
     while true; do
         read -r -p " -> 端口 [当前 ${cyan}${current_port}${none}，留空不改]: " port || return 1
@@ -1442,10 +1478,8 @@ modify_ss_config() {
     [[ -z "$vless_inbound" ]] || validate_distinct_ports "$(jq -r '.port' <<<"$vless_inbound")" "$port" || return 1
     new_ss_inbound=$(jq -c --argjson port "$port" --arg password "$password" '
         .port = $port | .settings.password = $password' <<< "$ss_inbound") || return 1
-    new_inbounds="[$new_ss_inbound]"
-    [[ -n "$vless_inbound" ]] && new_inbounds="[$vless_inbound, $new_ss_inbound]"
-
-    write_config "$new_inbounds" || return 1
+    write_config "[$new_ss_inbound]" modify || return 1
+    [[ $config_written == true ]] || return 0
     apply_config_and_restart || return 1
 
     success "配置修改成功！"
@@ -1568,8 +1602,11 @@ view_all_info() {
     draw_divider
 
     local ip inbound listen family required='' vless_inbound ss_inbound
-    vless_inbound=$(get_managed_inbound vless) || return 1
-    ss_inbound=$(get_managed_inbound shadowsocks) || return 1
+    read_managed_pair vless_inbound ss_inbound || return 1
+    if [[ -z $vless_inbound && -z $ss_inbound ]]; then
+        info "当前未安装任何受管协议，无订阅信息可显示。"
+        return 0
+    fi
     for inbound in "$vless_inbound" "$ss_inbound"; do
         [[ -n "$inbound" ]] || continue
         listen=$(jq -r '.listen // "::"' <<< "$inbound") || return 1
@@ -1594,18 +1631,22 @@ view_all_info() {
 
     if [[ -n "$vless_inbound" ]]; then
         local uuid port domain public_key pqv shortid flow method display_ip link_name_raw link_name_encoded vless_url
-        uuid=$(jq -r '(.settings.clients // .settings.users)[0].id' <<<"$vless_inbound") || return 1
-        port=$(jq -r '.port' <<<"$vless_inbound") || return 1
-        domain=$(jq -r '.streamSettings.realitySettings.serverNames[0]' <<<"$vless_inbound") || return 1
-        shortid=$(jq -r '.streamSettings.realitySettings.shortIds[0] // ""' <<<"$vless_inbound") || return 1
-        flow=$(jq -r '((.settings.clients // .settings.users)[0].flow // "") as $flow |
-            if $flow == "" then .settings.flow // "" else $flow end' <<< "$vless_inbound") || return 1
-        method=$(jq -r '.streamSettings.method // .streamSettings.network // "raw" | ascii_downcase' <<< "$vless_inbound") || return 1
+        local fields
+        fields=$(jq -er '
+            (.settings.clients // .settings.users)[0] as $user |
+            select(.settings.decryption == "none" and (.streamSettings.security // "" | ascii_downcase) == "reality" and
+                   (.streamSettings.realitySettings.shortIds | type == "array" and length > 0)) |
+            [$user.id, .port, .streamSettings.realitySettings.serverNames[0],
+             (.streamSettings.realitySettings.shortIds[0] // ""),
+             (if ($user.flow // "") == "" then .settings.flow // "" else $user.flow end),
+             (.streamSettings.method // .streamSettings.network // "raw" | ascii_downcase)] |
+            select(all(.[]; tostring | test("[[:cntrl:]]") | not)) | join("\u001c")' <<< "$vless_inbound") || {
+            error "VLESS 配置不完整或不支持导出，未生成订阅。"; return 1;
+        }
+        IFS=$'\034' read -r uuid port domain shortid flow method <<< "$fields"
         if ! is_valid_port "$port" || ! is_valid_uuid "$uuid" || ! is_valid_domain "$domain" ||
            [[ ! "$shortid" =~ ^([0-9a-fA-F]{2}){0,8}$ || ( "$flow" != "" && "$flow" != xtls-rprx-vision ) ||
-              ( "$method" != raw && "$method" != tcp ) ]] ||
-           ! jq -e '.settings.decryption == "none" and (.streamSettings.security // "" | ascii_downcase) == "reality" and
-               (.streamSettings.realitySettings.shortIds | type == "array" and length > 0)' >/dev/null <<< "$vless_inbound"; then
+              ( "$method" != raw && "$method" != tcp ) ]]; then
             error "VLESS 配置不完整或不支持导出，未生成订阅。"
             return 1
         fi
@@ -1638,10 +1679,9 @@ view_all_info() {
     fi
 
     if [[ -n "$ss_inbound" ]]; then
-        local port method password user_password ss_url
-        port=$(jq -r '.port' <<<"$ss_inbound") || return 1
-        method=$(jq -r '.settings.method' <<<"$ss_inbound") || return 1
-        password=$(jq -r '.settings.password' <<<"$ss_inbound") || return 1
+        local port method password user_password ss_url fields
+        fields=$(jq -r '[.port, .settings.method, .settings.password] | @tsv' <<< "$ss_inbound") || return 1
+        IFS=$'\t' read -r port method password <<< "$fields"
         if ! is_valid_port "$port" || [[ "$method" != 2022-blake3-aes-128-gcm ]] || ! validate_ss2022_password "$password"; then
             error "Shadowsocks 配置不完整或不支持导出，未生成订阅。"
             return 1
@@ -1653,15 +1693,12 @@ view_all_info() {
             if ($users | type) != "array" then error("invalid users")
             elif ($users | length) == 0 then ""
             elif $users[0].address != null then error("relay export unsupported")
-            else $users[0].password | select(type == "string") end' <<< "$ss_inbound") || {
+            else $users[0].password | select(type == "string" and length > 0) end' <<< "$ss_inbound") || {
             error "Shadowsocks 用户配置无效或为中继模式，未生成订阅。"; return 1;
         }
         if [[ -n "$user_password" ]]; then
             validate_ss2022_password "$user_password" || { error "Shadowsocks 用户密钥配置无效，未生成订阅。"; return 1; }
             password+=":$user_password"
-        elif [[ $(jq '(.settings.clients // .settings.users // []) | length' <<< "$ss_inbound") != 0 ]]; then
-            error "Shadowsocks 用户密钥配置为空，未生成订阅。"
-            return 1
         fi
         link_name_raw="$host X-ss2022"
         ss_url=$(generate_ss_url "$ip" "$port" "$password" "$method" "$link_name_raw") || return 1
@@ -1676,25 +1713,21 @@ view_all_info() {
         printf "    %s: ${cyan}%s${none}\n" "密码" "${password}"
     fi
 
-    if [ ${#links_array[@]} -gt 0 ]; then
-        draw_divider
-        local subscription_tmp
-        subscription_tmp=$(mktemp "${subscription_file}.XXXXXX") || return 1
-        if ! printf "%s\n" "${links_array[@]}" > "$subscription_tmp" ||
-           ! mv -fT -- "$subscription_tmp" "$subscription_file"; then
-            rm -f "$subscription_tmp"
-            error "保存订阅失败。"
-            return 1
-        fi
-        success "所有订阅链接已汇总保存到: $subscription_file"
-        printf '%b\n\n' "\n${yellow} --- V2Ray / Clash 等客户端可直接导入以下链接 --- ${none}"
-        for link in "${links_array[@]}"; do
-            printf '%b\n\n' "${cyan}${link}${none}"
-        done
-        draw_divider
-    else
-        info "当前未安装任何协议，无订阅信息可显示。"
+    draw_divider
+    local subscription_tmp
+    subscription_tmp=$(mktemp "${subscription_file}.XXXXXX") || return 1
+    if ! printf "%s\n" "${links_array[@]}" > "$subscription_tmp" ||
+       ! mv -fT -- "$subscription_tmp" "$subscription_file"; then
+        rm -f "$subscription_tmp"
+        error "保存订阅失败。"
+        return 1
     fi
+    success "所有订阅链接已汇总保存到: $subscription_file"
+    printf '%b\n\n' "\n${yellow} --- V2Ray / Clash 等客户端可直接导入以下链接 --- ${none}"
+    for link in "${links_array[@]}"; do
+        printf '%b\n\n' "${cyan}${link}${none}"
+    done
+    draw_divider
 }
 
 # --- 核心安装逻辑函数 ---

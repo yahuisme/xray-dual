@@ -192,6 +192,32 @@ render_config '{}' "[$v]" > "$xray_config_path"
 jq -e --arg uuid "$UUID" '.inbounds[0] | .settings.users[0].id==$uuid and (.settings|has("clients")|not) and .streamSettings.method=="raw" and (.streamSettings|has("network")|not) and .streamSettings.realitySettings.target=="www.sega.com:443" and (.streamSettings.realitySettings|has("dest")|not)' "$xray_config_path"
 ''')
 
+    def test_unchanged_edits_retain_backup_and_skip_restart(self):
+        self.run_shell(r'''
+s=$(build_ss_inbound 8388 "$KEY"); v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
+render_config '{}' "[$v,$s]" > "$xray_config_path"
+jq '.inbounds += [{"protocol":"http","port":8888}] | del(.log,.outbounds)' "$xray_config_path" > custom
+mv custom "$xray_config_path"
+ln "$xray_config_path" prior; printf older > "$xray_config_path.bak"
+for protocol in ss vless; do
+    modify_${protocol}_config <<< $'\n\n\n' || exit 91
+    [[ prior -ef "$xray_config_path" && $(<"$xray_config_path.bak") == older ]] || exit 92
+    ! grep -q '^systemctl restart' "$CASE/calls" || exit 93
+done
+modify_ss_config <<< $'8389\n' || exit 94
+jq -e '.inbounds[1].port == 8389 and .inbounds[2].protocol == "http" and .log == null and .outbounds == null' "$xray_config_path" || exit 95
+cmp prior "$xray_config_path.bak"
+''')
+
+    def test_no_managed_protocol_skips_public_ip(self):
+        view = re.search(r'^view_all_info\(\) \{\n.*?^\}', SOURCE.read_text(), re.M | re.S)[0]
+        self.run_shell(relocate(view) + r'''
+printf '{"inbounds":[{"protocol":"http"}]}' > "$xray_config_path"
+get_public_ip() { touch queried; return 1; }
+view_all_info > out 2>&1 || exit 91
+[[ ! -e queried ]] && grep -q '无订阅' out
+''')
+
     def test_old_and_new_vless_manage_modify_and_export(self):
         match = re.search(r'^view_all_info\(\) \{\n.*?^\}', SOURCE.read_text(), re.M | re.S)
         assert match
@@ -660,6 +686,25 @@ non_interactive_dispatcher install --type vless --uuid "$UUID" || exit 1
 non_interactive_dispatcher install --type ss || exit 1
 non_interactive_dispatcher install --type dual --uuid "$UUID" || exit 1
 [[ $(wc -l < "$CASE/args") == 3 && -s "$CASE/precheck" ]]
+''')
+
+    @unittest.skipUnless(os.environ.get('PINNED_INSTALLER'), 'set PINNED_INSTALLER for cache checks')
+    def test_verified_installer_reused_only_in_transaction(self):
+        wrapper = re.search(r'^execute_official_script\(\) \{\n.*?^\}', SOURCE.read_text(), re.M | re.S)[0]
+        self.run_shell(relocate(wrapper) + r'''
+xray_install_script_url=fixture xray_install_script_sha256=7f70c95f6b418da8b4f4883343d602964915e28748993870fd554383afdbe555
+curl() { echo fetch >> count; cat "$PINNED_INSTALLER"; }
+bash() {
+    echo "$2" >> actions
+    if [[ $2 == install ]]; then cp "$1" expected; else cmp "$1" expected; fi
+}
+transaction() {
+    local official_payload=''
+    execute_official_script install || return 1
+    execute_official_script install-geodata || return 1
+}
+transaction && transaction || exit 80
+[[ $(<count) == $'fetch\nfetch' && $(<actions) == $'install\ninstall-geodata\ninstall\ninstall-geodata' ]]
 ''')
 
     def test_official_wrapper_failure_propagation(self):
