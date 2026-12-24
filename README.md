@@ -4,23 +4,34 @@
 
 ## 使用
 
-以 **root** 在 Debian、Ubuntu 或其衍生系统的交互终端运行，需 Bash、`curl` 和 systemd：
+适用于 Debian、Ubuntu 及其衍生系统。以 **root** 在交互终端运行，需 Bash、`curl` 和 systemd。
+
+**重装前请备份配置。** 单协议重装保留另一协议，双协议重装会重新配置两者。
 
 ```bash
 curl -fsSLo xray-dual.sh https://raw.githubusercontent.com/yahuisme/xray-dual/main/install.sh && bash xray-dual.sh
 ```
 
-选择 `1` 安装，可选单协议或双协议。在防火墙和云安全组放行所选端口，再将链接导入支持对应协议的客户端：
+选择 `1` 安装，可选单协议或双协议。**双协议须使用不同端口。**
 
 - **VLESS-Reality**：默认 TCP `443`，客户端须支持 REALITY + Vision。SNI 填服务器可访问且支持 TLS 1.3 的域名（443），无需自有域名或证书。
-- **Shadowsocks-2022**：新装默认 TCP/UDP `8388`，客户端须支持 `2022-blake3-aes-128-gcm`。双协议须选不同端口。
+- **Shadowsocks-2022**：新装默认 TCP/UDP `8388`，客户端须支持 `2022-blake3-aes-128-gcm`。
+
+在防火墙和云安全组放行所选端口，再将链接导入支持对应协议的客户端。
 
 ## 管理
 
-再次运行 `bash xray-dual.sh` 进入菜单。配置：`/usr/local/etc/xray/config.json`；链接：`/root/xray_subscription_info.txt`（含凭据，请勿公开）；日志：`journalctl -u xray -n 50 --no-pager`。
+在下载目录执行 `bash xray-dual.sh` 返回菜单。重装后请重新导入对应链接。 **配置和链接包含凭据，请勿公开。**
 
-单协议重装保留另一个协议；双协议重装会重配两者。重装后请重新导入对应链接。
+| 项目 | 位置或命令 |
+| --- | --- |
+| 配置文件 | `/usr/local/etc/xray/config.json` |
+| 客户端信息 | `/root/xray_subscription_info.txt` |
+| 查看日志 | `journalctl -u xray -n 50 --no-pager` |
+| 参数与非交互安装 | `bash xray-dual.sh install --help` |
 
-**卸载会清除整个 Xray 的协议、配置、链接和日志，含自定义内容。输入 `y` 或 `Y` 确认，回车取消。**
+核心缺失但保留原服务和配置时，重装需 `python3`。恢复失败时，保留脚本报出的备份，手动恢复后再重试。
 
-参数及无交互安装：`bash xray-dual.sh install --help`。核心缺失但保留原服务和配置时，重装需 `python3`。恢复失败时，保留脚本报出的备份，手动恢复后再重试。
+### 卸载
+
+**卸载会清除 Xray 的所有协议、配置、备份、订阅和日志，含自定义内容。输入 `y` 或 `Y` 确认，回车取消。**
