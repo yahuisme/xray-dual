@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.22
+# 版本: v26.12.25
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.22"
+readonly SCRIPT_VERSION="v26.12.25"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -280,6 +280,7 @@ get_managed_inbound() {
 read_managed_pair() {
     local config rows
     config=$(load_config "$xray_config_path") || return 1
+    # shellcheck disable=SC2016 # jq variables, not shell parameters.
     rows=$(managed_jq '(.inbounds // []) | ("vless", "shadowsocks") as $p |
         managed_index($p) as $i | if $i == null then "" else .[$i] end' -cr <<< "$config") || return 1
     printf -v "$1" '%s' "${rows%%$'\n'*}"
@@ -615,29 +616,26 @@ validate_config_ports() {
     fi
 }
 
-check_config_port_for() {
-    local port="$1" protocol="$2" current="$3" other="$4" tag existing candidate
-    [[ -f "$xray_config_path" ]] || return 0
-    case "$protocol" in vless) tag=xray-dual-vless ;; shadowsocks) tag=xray-dual-ss ;; *) return 1 ;; esac
-    existing=$(load_config "$xray_config_path") || return 1
-    candidate=$(jq -cs --arg tag "$tag" --argjson port "$port" '
-        . as [$config, $old, $other] | $config
-        | .inbounds |= (((. // []) | map(select(. != $old and . != $other))) + [{tag:$tag,port:$port}])
-        ' <<< "$existing"$'\n'"${current:-null}"$'\n'"${other:-null}") || return 1
-    validate_config_ports "$candidate"
-}
-
-# 仅运行中的托管入站可以复用已占用的旧端口（含双协议互换）。
+# 用同一份配置判定端口归属和保留入站冲突，双协议重装允许互换端口。
 is_port_available_for() {
-    local port="$1" protocol="$2" also_replaced="${3:-}" current other='' current_port other_port=''
+    local port="$1" protocol="$2" also_replaced="${3:-}" config probe owned=false
     is_valid_port "$port" || { error "端口须为 1–65535 的十进制整数，不能有前导零。"; return 1; }
-    current=$(get_managed_inbound "$protocol") || return 2
-    if [[ -n "$also_replaced" ]]; then other=$(get_managed_inbound "$also_replaced") || return 2; fi
-    check_config_port_for "$port" "$protocol" "$current" "$other" || return 1
+    if [[ -e $xray_config_path || -L $xray_config_path ]]; then
+        config=$(load_config "$xray_config_path") || return 2
+        # shellcheck disable=SC2016 # jq variables, not shell parameters.
+        probe=$(managed_jq '
+            (.inbounds // []) |
+            [managed_index($protocol), (if $other != "" then managed_index($other) else empty end)
+                | select(. != null)] as $replace |
+            (any($replace[] as $i | .[$i].port; tostring == ($port | tostring))),
+            {inbounds: (delpaths($replace | map([.])) + [{port:$port,
+                tag:(if $protocol == "vless" then "xray-dual-vless" else "xray-dual-ss" end)}])}' -c --arg protocol "$protocol" \
+            --arg other "$also_replaced" --argjson port "$port" <<< "$config") || return 2
+        owned=${probe%%$'\n'*}
+        validate_config_ports "${probe#*$'\n'}" || return 1
+    fi
     if is_port_available "$port"; then return 0; else [[ $? == 1 ]] || return 2; fi
-    current_port=$(jq -r '.port // empty' <<< "$current") || return 2
-    if [[ -n "$other" ]]; then other_port=$(jq -r '.port // empty' <<< "$other") || return 2; fi
-    if [[ $port == "$current_port" || $port == "$other_port" ]] && systemctl is-active --quiet xray; then
+    if [[ $owned == true ]] && systemctl is-active --quiet xray; then
         return 0
     fi
     warning "端口 $port 已被占用，请选择其他端口。"

@@ -381,6 +381,18 @@ install_menu <<< 0 || exit 81
 [[ $(<headers) == header ]]
 ''')
 
+    def test_port_check_uses_one_config_snapshot(self):
+        self.run_shell(r'''
+v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
+s=$(build_ss_inbound 8388 "$KEY")
+render_config '{}' "[$v,$s]" > "$xray_config_path"
+jq() { if [[ ${!#} == "$xray_config_path" ]]; then echo read >> reads; fi; command jq "$@"; }
+ss() { echo busy; }
+is_port_available_for 8388 vless shadowsocks || exit 81
+[[ $(<reads) == read ]] || exit 82
+if is_port_available_for 8388 vless; then exit 83; fi
+''')
+
     def test_port_probe_failure(self):
         self.run_shell('ss() { return 2; }; if is_port_available 443; then exit 1; fi')
 
