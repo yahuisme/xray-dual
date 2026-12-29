@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.25
+# 版本: v26.12.29
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.25"
+readonly SCRIPT_VERSION="v26.12.29"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -178,8 +178,9 @@ build_vless_inbound() {
     local current listen
     current=$(get_managed_inbound vless) || return 1
     listen=$(inbound_listen "$current") || return 1
-    jq -n --argjson listen "$listen" --argjson port "$port" --arg uuid "$uuid" --arg domain "$domain" --arg private_key "$private_key" --arg shortid "$shortid" \
-    '{ "tag": "xray-dual-vless", "listen": $listen, "port": $port, "protocol": "vless", "settings": {"users": [{"id": $uuid, "flow": "xtls-rprx-vision"}], "decryption": "none"}, "streamSettings": {"method": "raw", "security": "reality", "realitySettings": {"show": false, "target": ($domain + ":443"), "xver": 0, "serverNames": [$domain], "privateKey": $private_key, "shortIds": [$shortid]}}, "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]} }'
+    printf '%s\n' "$uuid" "$private_key" |
+        jq -Rn --argjson listen "$listen" --argjson port "$port" --arg domain "$domain" --arg shortid "$shortid" '
+        [inputs] as [$uuid, $private_key] | { "tag": "xray-dual-vless", "listen": $listen, "port": $port, "protocol": "vless", "settings": {"users": [{"id": $uuid, "flow": "xtls-rprx-vision"}], "decryption": "none"}, "streamSettings": {"method": "raw", "security": "reality", "realitySettings": {"show": false, "target": ($domain + ":443"), "xver": 0, "serverNames": [$domain], "privateKey": $private_key, "shortIds": [$shortid]}}, "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"]} }'
 }
 
 build_ss_inbound() {
@@ -188,11 +189,11 @@ build_ss_inbound() {
     local current listen
     current=$(get_managed_inbound shadowsocks) || return 1
     listen=$(inbound_listen "$current") || return 1
-    jq --argjson listen "$listen" --argjson port "$port" --arg password "$password" \
-    '. as $current | { "tag": "xray-dual-ss", "listen": $listen, "port": $port, "protocol": "shadowsocks", "settings": {"method": "2022-blake3-aes-128-gcm", "password": $password} }
+    jq -Rn --argjson listen "$listen" --argjson port "$port" '
+    input as $password | (input | fromjson) as $current | { "tag": "xray-dual-ss", "listen": $listen, "port": $port, "protocol": "shadowsocks", "settings": {"method": "2022-blake3-aes-128-gcm", "password": $password} }
      | if $current == null then .settings.network = "tcp,udp"
        elif ($current.settings | has("network")) then .settings.network = $current.settings.network
-       else . end' <<< "${current:-null}"
+       else . end' <<< "$password"$'\n'"${current:-null}"
 }
 
 generate_reality_keys() {
@@ -204,33 +205,39 @@ generate_reality_keys() {
     [[ "$reality_private_key" =~ ^[A-Za-z0-9_-]{43}$ && "$reality_public_key" =~ ^[A-Za-z0-9_-]{43}$ ]]
 }
 
+# 仅通过标准输入把 PKCS#8 私钥交给 OpenSSL，不把密钥放进进程参数。
+derive_public_key() {
+    local header size
+    [[ $2 =~ ^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$ ]] || return 1
+    case $1 in
+        x25519) header='\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; size=32 ;;
+        mldsa65) header='\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x12\x04\x22\x80\x20'; size=1952 ;;
+        *) return 1 ;;
+    esac
+    { printf '%b' "$header" && printf '%s=' "$2" | tr '_-' '/+' | base64 -d; } |
+        openssl pkey -inform DER -passin pass: -pubout -outform DER 2>/dev/null |
+        tail -c "$size" | base64 -w0 | tr '/+' '_-' | tr -d '='
+}
+
 get_reality_public_key() {
-    local inbound="$1" public private output
-    private=$(jq -r '.streamSettings.realitySettings.privateKey // empty' <<< "$inbound") || return 1
-    if [[ ! -L "$xray_binary_path" && "$private" =~ ^[A-Za-z0-9_-]{43}$ ]] && output=$("$xray_binary_path" x25519 -i "$private" 2>/dev/null); then
-        public=$(awk '/^Password( \(PublicKey\))?:/ {print $NF; exit}' <<< "$output")
-        if [[ "$public" =~ ^[A-Za-z0-9_-]{43}$ ]]; then printf '%s\n' "$public"; return 0; fi
+    local private public
+    private=$(jq -r '.streamSettings.realitySettings.privateKey // empty' <<< "$1") || return 1
+    if ! public=$(derive_public_key x25519 "$private") || [[ ! $public =~ ^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$ ]]; then
+        error "无法推导 REALITY 公钥，请检查私钥和 OpenSSL 的 X25519 支持。"
+        return 1
     fi
-    error "Reality 公钥缺失且无法从私钥推导，未生成订阅。"
-    return 1
+    printf '%s\n' "$public"
 }
 
 get_reality_pqv() {
-    local inbound="$1" seed output verify canonical
-    seed=$(jq -r '.streamSettings.realitySettings.mldsa65Seed // empty' <<< "$inbound") || return 1
-    [[ -n "$seed" ]] || return 0
-    if [[ ! -L "$xray_binary_path" ]] && output=$("$xray_binary_path" mldsa65 -i "$seed" 2>/dev/null); then
-        verify=$(awk '/^Verify:/ {print $2; exit}' <<< "$output")
-        # ML-DSA-65 Verify is exactly 1952 bytes, unpadded canonical Base64URL.
-        if [[ "$verify" =~ ^[A-Za-z0-9_-]{2603}$ ]] &&
-           canonical=$(printf '%s=' "$verify" | tr '_-' '/+' | base64 -d | base64 -w0 | tr '+/' '-_' | tr -d '=') &&
-           [[ "$canonical" == "$verify" ]]; then
-            printf '%s\n' "$verify"
-            return 0
-        fi
+    local seed verify
+    seed=$(jq -r '.streamSettings.realitySettings.mldsa65Seed // empty' <<< "$1") || return 1
+    [[ -n $seed ]] || return 0
+    if ! verify=$(derive_public_key mldsa65 "$seed") || [[ ! $verify =~ ^[A-Za-z0-9_-]{2602}[AEIMQUYcgkosw048]$ ]]; then
+        error "无法推导 ML-DSA-65 验证公钥，请检查种子和 OpenSSL 3.5+ 支持。"
+        return 1
     fi
-    error "无法从 REALITY mldsa65Seed 推导有效的 ML-DSA-65 Verify，未生成订阅。"
-    return 1
+    printf '%s\n' "$verify"
 }
 
 load_config() {
@@ -412,15 +419,12 @@ write_config() {
         return 1
     fi
 
-    local test_log
-    test_log=$(mktemp) || { rm -f "$tmp_config"; return 1; }
-    if ! test_xray_config "$tmp_config" "$account" >"$test_log" 2>&1; then
-        error "Xray 配置校验失败，未替换现有配置。"
-        sed -n '1,40p' "$test_log" >&2 || true
-        rm -f "$tmp_config" "$test_log"
+    # Xray 校验错误可能包含完整私钥，不回显原始输出。
+    if ! test_xray_config "$tmp_config" "$account" >/dev/null 2>&1; then
+        error "Xray 配置校验失败，未替换现有配置。请检查入站参数和服务账户权限。"
+        rm -f "$tmp_config"
         return 1
     fi
-    rm -f "$test_log"
 
     # Each write owns its rollback material; never consume a previous .bak.
     if [[ -f "$xray_config_path" ]]; then
@@ -1146,6 +1150,11 @@ default_ss_port_for() {
     esac
 }
 
+# 交互修改提交后才导出合并订阅，先确认保留的 REALITY 密钥可用。
+check_reality_export() {
+    get_reality_public_key "$1" >/dev/null && get_reality_pqv "$1" >/dev/null
+}
+
 add_ss_to_vless() {
     info "开始追加安装 Shadowsocks-2022..."
     if [[ -z "$(get_public_ip)" ]]; then
@@ -1154,6 +1163,7 @@ add_ss_to_vless() {
     fi
     local vless_inbound vless_port default_ss_port ss_port ss_password ss_inbound
     vless_inbound=$(get_managed_inbound vless) || return 1
+    check_reality_export "$vless_inbound" || return 1
     vless_port=$(jq -r '.port' <<< "$vless_inbound") || return 1
     is_valid_port "$vless_port" || { error "现有 VLESS 端口无效。"; return 1; }
     default_ss_port=$(default_ss_port_for "$vless_port")
@@ -1271,15 +1281,19 @@ update_xray() {
     local failed=false
     run_core_install "$latest_version" || failed=true
     if [[ "$failed" == false ]] &&
-       { [[ ! -f "$xray_config_path" ]] || ! test_xray_config "$xray_config_path"; }; then
+       { [[ ! -f "$xray_config_path" ]] || ! test_xray_config "$xray_config_path" >/dev/null 2>&1; }; then
         error "新核心无法加载现有配置，正在回滚。"
         failed=true
     fi
     if [[ "$failed" == false ]]; then
         if "$transaction_was_active"; then restart_xray || failed=true
         else
-            systemctl stop xray && stop_residual_xray || failed=true
-            if systemctl is-active --quiet xray; then failed=true; fi
+            local state
+            if ! systemctl stop xray || ! stop_residual_xray ||
+               ! state=$(systemctl show xray -p ActiveState 2>/dev/null) || [[ $state != ActiveState=inactive ]]; then
+                error "无法确认 Xray 已停止，正在回滚。"
+                failed=true
+            fi
         fi
     fi
     if [[ "$failed" == false ]]; then restore_enablement || failed=true; fi
@@ -1401,12 +1415,12 @@ modify_config_menu() {
 modify_vless_config() {
     info "开始修改 VLESS-Reality 配置..."
     local vless_inbound current_port current_uuid current_domain port uuid domain new_vless_inbound ss_inbound
-    vless_inbound=$(get_managed_inbound vless) || return 1
+    read_managed_pair vless_inbound ss_inbound || return 1
     local fields
     fields=$(jq -r '[.port, (.settings.clients // .settings.users)[0].id,
         .streamSettings.realitySettings.serverNames[0]] | @tsv' <<< "$vless_inbound") || return 1
     IFS=$'\t' read -r current_port current_uuid current_domain <<< "$fields"
-    get_reality_public_key "$vless_inbound" >/dev/null || return 1
+    check_reality_export "$vless_inbound" || return 1
 
     while true; do
         read -r -p " -> 端口 [当前 ${cyan}${current_port}${none}，留空不改]: " port || return 1
@@ -1427,12 +1441,11 @@ modify_vless_config() {
         if is_valid_domain "$domain"; then break; else error "域名格式无效，请重新输入。"; fi
     done
 
-    ss_inbound=$(get_managed_inbound shadowsocks) || return 1
     [[ -z "$ss_inbound" ]] || validate_distinct_ports "$port" "$(jq -r '.port' <<<"$ss_inbound")" || return 1
     # Update only prompted values; preserve extra users, transport options,
     # REALITY short IDs and an unchanged custom target.
-    new_vless_inbound=$(jq -c --argjson port "$port" --arg uuid "$uuid" --arg domain "$domain" --arg current_domain "$current_domain" '
-        .port = $port
+    new_vless_inbound=$(jq -Rnc --argjson port "$port" --arg domain "$domain" --arg current_domain "$current_domain" '
+        input as $uuid | (input | fromjson) | .port = $port
         | .settings.users = (.settings.clients // .settings.users)
         | del(.settings.clients)
         | .settings.users[0].id = $uuid
@@ -1440,7 +1453,7 @@ modify_vless_config() {
             .streamSettings.realitySettings.serverNames[0] = $domain
             | .streamSettings.realitySettings.target = ($domain + ":443")
             | del(.streamSettings.realitySettings.dest)
-          else . end' <<< "$vless_inbound") || return 1
+          else . end' <<< "$uuid"$'\n'"$vless_inbound") || return 1
     write_config "[$new_vless_inbound]" modify || return 1
     [[ $config_written == true ]] || return 0
     apply_config_and_restart || return 1
@@ -1452,7 +1465,8 @@ modify_vless_config() {
 modify_ss_config() {
     info "开始修改 Shadowsocks-2022 配置..."
     local ss_inbound current_port current_password port password new_ss_inbound vless_inbound
-    ss_inbound=$(get_managed_inbound shadowsocks) || return 1
+    read_managed_pair vless_inbound ss_inbound || return 1
+    [[ -z $vless_inbound ]] || check_reality_export "$vless_inbound" || return 1
     local fields
     fields=$(jq -r '[.port, .settings.password] | @tsv' <<< "$ss_inbound") || return 1
     IFS=$'\t' read -r current_port current_password <<< "$fields"
@@ -1472,10 +1486,10 @@ modify_ss_config() {
         return 1
     fi
 
-    vless_inbound=$(get_managed_inbound vless) || return 1
     [[ -z "$vless_inbound" ]] || validate_distinct_ports "$(jq -r '.port' <<<"$vless_inbound")" "$port" || return 1
-    new_ss_inbound=$(jq -c --argjson port "$port" --arg password "$password" '
-        .port = $port | .settings.password = $password' <<< "$ss_inbound") || return 1
+    new_ss_inbound=$(jq -Rnc --argjson port "$port" '
+        input as $password | (input | fromjson) | .port = $port | .settings.password = $password' \
+        <<< "$password"$'\n'"$ss_inbound") || return 1
     write_config "[$new_ss_inbound]" modify || return 1
     [[ $config_written == true ]] || return 0
     apply_config_and_restart || return 1
@@ -1578,7 +1592,7 @@ generate_ss_url() {
 
     # SIP002 forbids Base64 userinfo for AEAD-2022.
     if [[ "$method" == 2022-* ]]; then
-        encoded_userinfo=$(jq -nr --arg method "$method" --arg password "$password" '($method|@uri) + ":" + ($password|@uri)') || return 1
+        encoded_userinfo=$(jq -Rr --arg method "$method" '($method|@uri) + ":" + @uri' <<< "$password") || return 1
     else
         encoded_userinfo=$(printf '%s' "$method:$password" | base64 -w0 | tr '+/' '-_' | tr -d '=') || return 1
     fi

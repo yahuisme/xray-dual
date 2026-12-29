@@ -85,7 +85,7 @@ view_all_info() { :; }
 KEY=AAAAAAAAAAAAAAAAAAAAAA==
 UUID=00112233-4455-4677-8899-aabbccddeeff
 PRIV=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-PUB=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+PUB=L-V9o0fNYkMVKNqsX7spBzD_9oSvxM_C7ZCZX1jLO3Q
 '''
             if 'WorkingDirectory' not in body:
                 setup += '\nservice_workdir() { printf "%s" "$CASE"; }\n'
@@ -117,14 +117,59 @@ printf 'invalid' > work/config.json
 if test_xray_config /proc/self/cwd/config.json; then exit 82; fi
 ''')
 
+    def test_update_must_confirm_stopped_state(self):
+        self.run_shell(r'''
+STATE=inactive
+printf '{}' > "$xray_config_path"
+eval "$(declare -f systemctl | sed '1s/systemctl/original_ctl/')"
+systemctl() {
+    if [[ -e stopped && $1 == show && $* == *ActiveState* ]]; then
+        touch checked; printf 'ActiveState=inactive\n'; return 5
+    fi
+    if [[ $1 == stop ]]; then touch stopped; fi
+    original_ctl "$@"
+}
+execute_official_script() {
+    if [[ $1 == install ]]; then sed -i 's/Xray 1[.]0[.]0/Xray 2.0.0/' "$xray_binary_path"; fi
+}
+if update_xray; then exit 81; fi
+[[ -e checked && $(installed_core_version) == 1.0.0 ]]
+''')
+
+    def test_validation_failure_keeps_credentials_private(self):
+        self.run_shell(r'''
+s=$(build_ss_inbound 8388 "$KEY")
+test_xray_config() { printf 'invalid privateKey: SENTINEL\n' >&2; touch probed; return 1; }
+if write_config "[$s]" >output 2>&1; then exit 81; fi
+[[ -e probed && ! -e $xray_config_path ]]
+grep -q 校验失败 output
+if grep -q SENTINEL output; then exit 82; fi
+''')
+
+    def test_no_credentials_in_helper_arguments(self):
+        self.run_shell(r'''
+jq() {
+    if [[ $* == *"$PRIV"* || $* == *"$UUID"* || $* == *"$KEY"* ]]; then touch leaked; fi
+    command jq "$@"
+}
+printf '#!/bin/bash\nif [[ $2 == -i ]]; then touch leaked; fi\nprintf "Password: %%s\\n" "%s"\n' "$PUB" > "$xray_binary_path"
+v=$(build_vless_inbound 443 "$UUID" www.example.com "$PRIV" "$PUB")
+s=$(build_ss_inbound 8388 "$KEY")
+get_reality_public_key "$v" >/dev/null
+generate_ss_url 192.0.2.1 8388 "$KEY" 2022-blake3-aes-128-gcm test >/dev/null
+render_config '{}' "[$v,$s]" > "$xray_config_path"
+modify_vless_config <<< $'\n\n\n'
+modify_ss_config <<< $'\n\n'
+[[ ! -e leaked ]]
+''')
+
     def test_reality_public_key_derived_not_stale(self):
         self.run_shell(r'''
 v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
 jq -e '.streamSettings.realitySettings | has("publicKey") | not' <<< "$v"
-v=$(jq --arg public "$PUB" '.streamSettings.realitySettings.publicKey=$public' <<< "$v")
-printf '#!/bin/bash\nprintf "Password: %s\\n"\n' "$PRIV" > "$xray_binary_path"
-[[ $(get_reality_public_key "$v") == "$PRIV" ]]
-printf '#!/bin/bash\nprintf "Password: %s\\n"\nexit 7\n' "$PRIV" > "$xray_binary_path"
+v=$(jq '.streamSettings.realitySettings.publicKey="stale"' <<< "$v")
+[[ $(get_reality_public_key "$v") == "$PUB" ]]
+openssl() { command openssl "$@"; return 7; }
 if get_reality_public_key "$v"; then exit 1; fi
 ''')
 
@@ -263,7 +308,7 @@ for tag in xray-dual-vless legacy inherited; do
     v=$(jq '.settings.flow=.settings.users[0].flow | .settings.users[0].flow=""' <<< "$v")
     tag=legacy
   fi
-  jq -n --argjson v "$v" --arg tag "$tag" '{inbounds:[($v | if $tag == "legacy" then . else .tag=$tag end)],outbounds:[{protocol:"freedom"}]}' > "$xray_config_path"
+  jq --arg tag "$tag" '{inbounds:[(if $tag == "legacy" then . else .tag=$tag end)],outbounds:[{protocol:"freedom"}]}' <<< "$v" > "$xray_config_path"
   "$XRAY_TEST_BINARY" run -test -config "$xray_config_path" >/dev/null || exit 81
   [[ -n "$(get_managed_inbound vless)" ]] || exit 82
   rm -f "$CASE/subscription"
@@ -741,14 +786,13 @@ done
 ''')
 
     def test_config_staging_failures_leave_original_and_no_staging_file(self):
-        for phase in ('chmod', 'log-temp', 'backup-temp', 'rename'):
+        for phase in ('chmod', 'backup-temp', 'rename'):
             with self.subTest(phase=phase):
                 self.run_shell('PHASE=' + phase + r'''
 printf '{}' > "$xray_config_path"; cp -p "$xray_config_path" "$CASE/original-config"
 s=$(build_ss_inbound 8388 "$KEY")
 chmod() { [[ "$PHASE" != chmod ]] || return 1; command chmod "$@"; }
 mktemp() {
- if [[ "$PHASE" == log-temp && $# == 0 ]]; then return 1; fi
  if [[ "$PHASE" == backup-temp && "$*" == *rollback* ]]; then return 1; fi
  command mktemp "$@"
 }
@@ -1123,7 +1167,7 @@ PRIV=$reality_private_key; PUB=$reality_public_key
 v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB")
 if "$LEGACY"; then v=$(jq '.settings.clients=.settings.users | del(.settings.users) | .streamSettings.network="tcp" | del(.streamSettings.method) | .streamSettings.realitySettings.dest=.streamSettings.realitySettings.target | del(.streamSettings.realitySettings.target)' <<< "$v"); fi
 s=$(build_ss_inbound 8388 "$KEY")
-jq -n --argjson v "$v" --argjson s "$s" '{inbounds:[$v,$s],outbounds:[{protocol:"freedom"}]}' > "$xray_config_path"
+jq '{inbounds:.,outbounds:[{protocol:"freedom"}]}' <<< "[$v,$s]" > "$xray_config_path"
 "$xray_binary_path" run -test -config "$xray_config_path" || exit 1
 STATE=inactive
 view_all_info > "$CASE/view-original" || exit 1
@@ -1152,7 +1196,11 @@ done
 printf '#!/bin/bash\nexec "%s" "$@"\n' "$XRAY_TEST_BINARY" > "$xray_binary_path"
 generate_reality_keys || exit 1
 v=$(build_vless_inbound 443 "$UUID" www.sega.com "$reality_private_key" "$reality_public_key")
-v=$(jq '.streamSettings.realitySettings.mldsa65Seed="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"' <<< "$v")
+keys=$("$XRAY_TEST_BINARY" mldsa65)
+seed=$(awk '/^Seed:/ {print $2}' <<< "$keys")
+verify=$(awk '/^Verify:/ {print $2}' <<< "$keys")
+v=$(jq -Rn 'input as $seed | (input | fromjson) | .streamSettings.realitySettings.mldsa65Seed=$seed' <<< "$seed"$'\n'"$(jq -c . <<< "$v")")
+[[ $(get_reality_pqv "$v") == "$verify" ]]
 render_config '{}' "[$v]" > "$xray_config_path"
 "$xray_binary_path" run -test -config "$xray_config_path" || exit 1
 view_all_info > "$CASE/view" || exit 1
@@ -1168,14 +1216,21 @@ PY
 "$xray_binary_path" run -test -config "$CASE/client.json" || exit 1
 STATE=inactive
 modify_vless_config <<< $'\n\n\n' > "$CASE/modify" || exit 1
-jq -e '.inbounds[0].streamSettings.realitySettings.mldsa65Seed=="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"' "$xray_config_path"
+[[ $(jq -r '.inbounds[0].streamSettings.realitySettings.mldsa65Seed' "$xray_config_path") == "$seed" ]]
 "$xray_binary_path" run -test -config "$xray_config_path" || exit 1
 # No derived result (or even valid-looking output on nonzero exit) may replace a subscription.
 cp "$CASE/subscription" "$CASE/original-subscription"
+eval "$(declare -f derive_public_key | sed '1s/derive_public_key/real_derive/')"
+derive_public_key() {
+ if [[ $1 != mldsa65 ]]; then real_derive "$@"; return; fi
+ touch attempted
+ if [[ $MODE == failed ]]; then real_derive "$@"; return 9; fi
+ printf bad
+}
 for MODE in malformed failed; do
- printf '#!/bin/bash\nprintf "Verify: bad\\n"\nexit 0\n' > "$xray_binary_path"
- if [[ "$MODE" == failed ]]; then printf '#!/bin/bash\n"%s" "$@"\nexit 9\n' "$XRAY_TEST_BINARY" > "$xray_binary_path"; fi
+ rm -f attempted
  if view_all_info > "$CASE/failure"; then exit 1; fi
+ [[ -e attempted ]]
  cmp "$CASE/subscription" "$CASE/original-subscription"
 done
 ''')
@@ -1825,6 +1880,25 @@ execute_official_script() {
 }
 if update_xray; then exit 80; fi
 [[ -e installer-called && $(< "$xray_config_path") == '{}' && "$STATE" == active && -z "$transaction_backup" ]] || exit 81
+''')
+
+    def test_ss_changes_require_exportable_retained_reality(self):
+        self.run_shell(r'''
+v=$(build_vless_inbound 443 "$UUID" www.example.com "$PRIV" "$PUB" |
+    jq -c '.streamSettings.realitySettings.mldsa65Seed="AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"')
+s=$(build_ss_inbound 8388 "$KEY")
+derive_public_key() {
+ if [[ $1 == x25519 ]]; then printf '%s' "$PUB"; return; fi
+ touch attempted; return 1
+}
+write_config() { touch written; return 1; }
+for action in add_ss_to_vless modify_ss_config; do
+ rm -f attempted
+ if [[ $action == add_ss_to_vless ]]; then pair="[$v]"; else pair="[$v,$s]"; fi
+ render_config '{}' "$pair" > "$xray_config_path"
+ if "$action" <<< $'8390\nAAAAAAAAAAAAAAAAAAAAAA=='; then exit 80; fi
+ [[ -e attempted && ! -e written ]] || exit 81
+done
 ''')
 
     def test_interactive_ss_port_can_be_chosen_when_vless_is_65535(self):
