@@ -123,7 +123,7 @@ STATE=inactive
 printf '{}' > "$xray_config_path"
 eval "$(declare -f systemctl | sed '1s/systemctl/original_ctl/')"
 systemctl() {
-    if [[ -e stopped && $1 == show && $* == *ActiveState* ]]; then
+    if [[ -e stopped && ! -e checked && $1 == show && $* == *ActiveState* ]]; then
         touch checked; printf 'ActiveState=inactive\n'; return 5
     fi
     if [[ $1 == stop ]]; then touch stopped; fi
@@ -133,7 +133,7 @@ execute_official_script() {
     if [[ $1 == install ]]; then sed -i 's/Xray 1[.]0[.]0/Xray 2.0.0/' "$xray_binary_path"; fi
 }
 if update_xray; then exit 81; fi
-[[ -e checked && $(installed_core_version) == 1.0.0 ]]
+[[ -e checked && $(installed_core_version) == 1.0.0 && -z $transaction_backup ]]
 ''')
 
     def test_validation_failure_keeps_credentials_private(self):
@@ -226,8 +226,8 @@ render_config '{}' '[]' > "$CASE/fresh.json"
 jq -e '.outbounds[0].settings=={} and .outbounds[0].streamSettings.sockopt.domainStrategy=="UseIPv4v6"' "$CASE/fresh.json"
 render_config '{"outbounds":[{"protocol":"freedom","settings":{"domainStrategy":"UseIPv4v6"}}]}' '[]' > "$CASE/migrated.json"
 jq -e --slurpfile expected "$CASE/fresh.json" '.==$expected[0]' "$CASE/migrated.json"
-custom='[{"protocol":"freedom","settings":{"domainStrategy":"UseIPv4","redirect":"127.0.0.1:9000"},"tag":"custom"}]'
-render_config "{\"outbounds\":$custom}" '[]' | jq -e '.outbounds[0] | .tag=="custom" and .settings.redirect=="127.0.0.1:9000" and (.settings|has("domainStrategy")|not) and .streamSettings.sockopt.domainStrategy=="UseIPv4"'
+custom='[{"protocol":"FrEeDoM","settings":{"domainStrategy":"UseIPv4","redirect":"127.0.0.1:9000"},"tag":"custom"}]'
+render_config "{\"outbounds\":$custom}" '[]' | jq -e '.outbounds[0] | .protocol=="FrEeDoM" and .tag=="custom" and .settings.redirect=="127.0.0.1:9000" and (.settings|has("domainStrategy")|not) and .streamSettings.sockopt.domainStrategy=="UseIPv4"'
 ''')
 
     def test_migration_matches_core_alias_precedence(self):
@@ -302,7 +302,7 @@ PRIV=$(awk '/^PrivateKey:/ {print $2; exit}' <<< "$keys")
 PUB=$(awk '/^Password( \(PublicKey\))?:/ {print $NF; exit}' <<< "$keys")
 printf '#!/bin/bash\nexec "%s" "$@"\n' "$XRAY_TEST_BINARY" > "$xray_binary_path"
 v=$(build_vless_inbound 443 "$UUID" www.sega.com "$PRIV" "$PUB" | jq '
-  del(.tag) | .listen="0.0.0.0" | .streamSettings.method="TCP" | .streamSettings.security="ReALiTY"')
+  del(.tag) | .protocol="VLeSs" | .listen="0.0.0.0" | .streamSettings.method="TCP" | .streamSettings.security="ReALiTY"')
 for tag in xray-dual-vless legacy inherited; do
   if [[ $tag == inherited ]]; then
     v=$(jq '.settings.flow=.settings.users[0].flow | .settings.users[0].flow=""' <<< "$v")
@@ -314,6 +314,21 @@ for tag in xray-dual-vless legacy inherited; do
   rm -f "$CASE/subscription"
   view_all_info >/dev/null || exit 83
   grep -Fq "type=tcp&security=reality&sni=www.sega.com&fp=chrome&pbk=$PUB" "$CASE/subscription" || exit 84
+done
+s=$(build_ss_inbound 8388 "$KEY" | jq '.protocol="Shadowsocks" | .listen="0.0.0.0"')
+STATE=inactive
+for mode in tagged legacy; do
+  if [[ $mode == legacy ]]; then s=$(jq 'del(.tag)' <<< "$s"); fi
+  jq '{inbounds:.}' <<< "[$v,$s]" > "$xray_config_path"
+  test_xray_config "$xray_config_path" >/dev/null 2>&1 || exit 85
+  cp "$xray_config_path" before
+  view_all_info >/dev/null || exit 86
+  cmp before "$xray_config_path"
+  modify_ss_config <<< $'8389\n' >/dev/null || exit 87
+  modify_vless_config <<< $'444\n\n\n' >/dev/null || exit 88
+  jq -e '[.inbounds[] | [.protocol,.port]] == [["VLeSs",444],["Shadowsocks",8389]]' "$xray_config_path" >/dev/null
+  grep -Fq '@192.0.2.1:8389#' "$CASE/subscription"
+  grep -Fq '@192.0.2.1:444?' "$CASE/subscription"
 done
 ''')
 
@@ -337,6 +352,46 @@ if view_all_info; then exit 82; fi
 get_public_ip() { [[ "$1" == 6 ]] && echo 2001:db8::1; }
 view_all_info >/dev/null || exit 83
 grep -Fq '@[2001:db8::1]:8388' "$CASE/subscription"
+for which in 0 1; do
+ render_config '{}' "[$v,$s]" | jq --argjson i "$which" '.inbounds[$i].streamSettings.sockopt.v6only=true' > "$xray_config_path"
+ cp "$CASE/subscription" prior
+ get_public_ip() { echo 192.0.2.1; }
+ if view_all_info >/dev/null; then echo 'IPv4 link for IPv6-only socket'; exit 84; fi
+ cmp prior "$CASE/subscription"
+ get_public_ip() { [[ $1 == 6 ]] && echo 2001:db8::2; }
+ view_all_info >/dev/null || exit 85
+ [[ $(grep -Fc '@[2001:db8::2]:' "$CASE/subscription") == 2 ]] || exit 86
+ jq --argjson i "$((1-which))" '.inbounds[$i].listen="0.0.0.0"' "$xray_config_path" > conflict
+ mv conflict "$xray_config_path"
+ get_public_ip() { touch unexpected; echo 192.0.2.1; }
+ if view_all_info >/dev/null || [[ -e unexpected ]]; then exit 87; fi
+done
+''')
+
+    def test_unconfirmed_stop_preserves_files(self):
+        for action in ('uninstall', 'install', 'edit'):
+            with self.subTest(action=action):
+                self.run_shell('action='+action+'\n'+r'''
+printf '{}' > "$xray_config_path"
+if [[ $action == install ]]; then begin_transaction || exit 80; fi
+printf CURRENT > "$xray_config_path"
+systemctl() {
+ case $1 in
+  stop) touch stopped;;
+  show) [[ -f stopped ]] || exit 90; touch checked; echo ActiveState=inactive; return 5;;
+  is-active) return 5;;
+  disable) touch disabled;;
+ esac
+}
+case $action in
+ uninstall) if uninstall_xray <<< y; then exit 81; fi;;
+ install) rollback_transaction || :; [[ -n $transaction_backup && $(< "$transaction_backup/3") == '{}' ]] || exit 83;;
+ edit) config_written=true; config_was_active=false; config_backup=$CASE/original; printf OLD > "$config_backup"
+       if rollback_config_and_restart; then exit 82; fi
+       [[ $(< "$CASE/original") == OLD ]];;
+esac
+[[ -e stopped && -e checked && ! -e disabled && -e "$CASE/systemd/xray.service" ]]
+[[ $(< "$xray_config_path") == CURRENT ]]
 ''')
 
     def test_partial_uninstall_skips_official(self):

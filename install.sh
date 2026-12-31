@@ -3,13 +3,13 @@
 # ==============================================================================
 # Xray 双协议极简一键安装脚本 (VLESS-Reality & Shadowsocks-2022)
 # 系统支持: Debian 10+ / Ubuntu 20.04+
-# 版本: v26.12.29
+# 版本: v26.12.31
 # ==============================================================================
 
 set -euo pipefail
 
 # --- 全局常量定义 ---
-readonly SCRIPT_VERSION="v26.12.29"
+readonly SCRIPT_VERSION="v26.12.31"
 readonly xray_config_path="/usr/local/etc/xray/config.json"
 readonly xray_binary_path="/usr/local/bin/xray"
 readonly xray_install_script_url="https://raw.githubusercontent.com/XTLS/Xray-install/e741a4f56d368afbb9e5be3361b40c4552d3710d/install-release.sh"
@@ -256,20 +256,21 @@ load_config() {
 managed_jq() {
     local filter="$1"; shift
     jq "$@" '
+    def protocol_name: (.protocol // "" | ascii_downcase);
     def managed_index($protocol):
         (if $protocol == "vless" then "xray-dual-vless"
          elif $protocol == "shadowsocks" then "xray-dual-ss" else error("unknown protocol") end) as $tag
         | to_entries
         | map(select(.value.tag == $tag)) as $tagged
         | if ($tagged | length) > 0 then $tagged else
-            map(select(.value | .tag == null and .protocol == $protocol and .listen == "0.0.0.0" and
+            map(select(.value | .tag == null and protocol_name == $protocol and .listen == "0.0.0.0" and
                 (if $protocol == "shadowsocks" then .settings.method == "2022-blake3-aes-128-gcm"
                  else ((.settings.clients // .settings.users)[0].flow // "") as $flow |
                   (if $flow == "" then .settings.flow else $flow end) == "xtls-rprx-vision" and
                       (.streamSettings.security // "" | ascii_downcase) == "reality" and
                       .streamSettings.realitySettings.shortIds[0] == "20220701" end)))
           end
-        | if length > 1 or (length == 1 and .[0].value.protocol != $protocol)
+        | if length > 1 or (length == 1 and (.[0].value | protocol_name) != $protocol)
           then error($protocol + " 托管入站不唯一或标签冲突，请检查 tag") else .[0].key end;
     '"$filter"
 }
@@ -308,7 +309,7 @@ render_config() {
     # shellcheck disable=SC2016 # jq variables, not shell parameters.
     managed_jq '
     def modern_vless:
-        if .protocol == "vless" and (.tag == "xray-dual-vless" or .tag == null) then
+        if protocol_name == "vless" and (.tag == "xray-dual-vless" or .tag == null) then
             # Match core alias precedence: clients wins, method/target win.
             .settings.users = (.settings.clients // .settings.users)
             | del(.settings.clients)
@@ -330,7 +331,8 @@ render_config() {
         # 原位更新并迁移受管 VLESS，不移动其他入站或补写默认项。
         $inbounds[0] as $new |
         (.inbounds | managed_index("vless")) as $v |
-        (if $new.protocol == "vless" then $v else (.inbounds | managed_index($new.protocol)) end) as $i |
+        ($new | protocol_name) as $protocol |
+        (if $protocol == "vless" then $v else (.inbounds | managed_index($protocol)) end) as $i |
         if $i == null then error("managed inbound missing") else .inbounds[$i] = $new end |
         if $v == null then . else .inbounds[$v] |= modern_vless end
       else
@@ -343,7 +345,7 @@ render_config() {
       .outbounds = (if .outbounds == null
         then [{"protocol": "freedom", "settings": {}, "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4v6"}}}]
         else .outbounds | map(
-            if .protocol == "freedom" then
+            if protocol_name == "freedom" then
                 (if (.targetStrategy // "" | ascii_downcase) != "" and (.targetStrategy | ascii_downcase) != "asis" then .targetStrategy
                  elif (.settings.targetStrategy // "") != "" then .settings.targetStrategy
                  else .settings.domainStrategy // "" end) as $strategy |
@@ -765,6 +767,13 @@ managed_processes() {
     done
 }
 
+# 停止后必须确认 inactive，查询失败或服务仍在切换时保留现场。
+stop_xray_unit() {
+    local state
+    systemctl stop xray && state=$(systemctl show xray -p ActiveState) &&
+        [[ $state == ActiveState=inactive ]]
+}
+
 stop_residual_xray() {
     local pids pid executable attempt
     pids=$(managed_processes) || { error "无法检查残留 Xray 进程，已停止清理。"; return 1; }
@@ -1032,8 +1041,7 @@ rollback_transaction() {
     local restored=true path index=0
     # Stop first: retain every file if stopping or inspection fails.
     if [[ -f /etc/systemd/system/xray.service ]]; then
-        systemctl stop xray || restored=false
-        if systemctl is-active --quiet xray; then restored=false; fi
+        stop_xray_unit || { error "无法确认停服，恢复材料保留在: $transaction_backup"; return 1; }
         if [[ ! -e "$transaction_backup/6" ]]; then
             systemctl disable xray || restored=false
         fi
@@ -1288,9 +1296,7 @@ update_xray() {
     if [[ "$failed" == false ]]; then
         if "$transaction_was_active"; then restart_xray || failed=true
         else
-            local state
-            if ! systemctl stop xray || ! stop_residual_xray ||
-               ! state=$(systemctl show xray -p ActiveState 2>/dev/null) || [[ $state != ActiveState=inactive ]]; then
+            if ! stop_xray_unit || ! stop_residual_xray; then
                 error "无法确认 Xray 已停止，正在回滚。"
                 failed=true
             fi
@@ -1328,7 +1334,7 @@ uninstall_xray() {
     fi
     info "正在卸载 Xray..."
     if [[ -f /etc/systemd/system/xray.service ]]; then
-        systemctl stop xray || return 1
+        stop_xray_unit || { error "无法确认停服，已中止卸载。"; return 1; }
         systemctl disable xray || return 1
     fi
     stop_residual_xray || return 1
@@ -1555,8 +1561,7 @@ rollback_config_and_restart() {
     recovery_pending=true
     local restore_service="${1:-true}"
     if "$restore_service"; then
-        systemctl stop xray || return 1
-        if systemctl is-active --quiet xray; then return 1; fi
+        stop_xray_unit || return 1
         stop_residual_xray || return 1
     fi
     if [[ -z "$config_backup" ]]; then
@@ -1613,7 +1618,7 @@ view_all_info() {
     printf '%b\n' "${cyan} Xray 配置及订阅信息${none}"
     draw_divider
 
-    local ip inbound listen family required='' vless_inbound ss_inbound
+    local ip inbound family required='' vless_inbound ss_inbound
     read_managed_pair vless_inbound ss_inbound || return 1
     if [[ -z $vless_inbound && -z $ss_inbound ]]; then
         info "当前未安装任何受管协议，无订阅信息可显示。"
@@ -1621,12 +1626,13 @@ view_all_info() {
     fi
     for inbound in "$vless_inbound" "$ss_inbound"; do
         [[ -n "$inbound" ]] || continue
-        listen=$(jq -r '.listen // "::"' <<< "$inbound") || return 1
-        case "$listen" in
-            ::|'') continue ;;
-            *:*) family=6 ;;
-            *) family=4 ;;
-        esac
+        family=$(jq -r '
+            (.listen // "::") as $listen |
+            if $listen == "::" or $listen == "" then
+              if .streamSettings.sockopt.v6only == true then "6" else "" end
+            elif ($listen | contains(":")) then "6" else "4" end
+        ' <<< "$inbound") || return 1
+        [[ -n $family ]] || continue
         if [[ -n "$required" && "$required" != "$family" ]]; then
             error "两个入站没有共同的监听地址族，未生成订阅。"; return 1
         fi
